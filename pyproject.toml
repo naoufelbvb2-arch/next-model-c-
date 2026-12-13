@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "predictive-spring-cell"
+version = "2.5.0"
+description = "Predictive Spring Cell (Level 1) & Predictive Spring Network (Level 2): continual learning with 3-state elastic springs, local PC inference, and dormant pools."
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+filterwarnings = [
+    "error::RuntimeWarning",
+]
