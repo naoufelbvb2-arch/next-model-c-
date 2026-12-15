@@ -1,0 +1,54 @@
+# Level 6B — 10M Colab Pro A100 Continual Benchmark & Profiler Config (`v6.1.0-locked`)
+name: scale_10m_v6
+model_kind: spring_v6
+preset: preset_10m
+seed: 20266110
+device: auto
+compute_dtype: auto
+batch_size: 32
+chunk_bytes: 256
+eval_batch_size: 16
+hot_plug_before_phase3: 2
+relax_steps: 5
+checkpoint_every_steps: 200
+profile_warmup_steps: 3
+profile_steps: 5
+vram_probe_seq_lens: [128, 512, 2048]
+generation_bytes: 128
+output_dir: runs/scale_10m_v6
+
+model_overrides:
+  auto_wake: true
+  protect_backbone: true
+  k_pc: 1
+
+phases:
+  - name: prose
+    dataset_id: roneneldan/TinyStories
+    dataset_config: null
+    train_split: train
+    val_split: validation
+    format_kind: text
+    train_bytes: 15728640
+    val_bytes: 524288
+    prompt: "Once upon a time, beside a quiet harbor,"
+
+  - name: math
+    dataset_id: openai/gsm8k
+    dataset_config: main
+    train_split: train
+    val_split: test
+    format_kind: qa
+    train_bytes: 15728640
+    val_bytes: 524288
+    prompt: "A bakery makes 24 loaves in the morning and sells 9."
+
+  - name: code
+    dataset_id: iamtarun/python_code_instructions_18k_alpaca
+    dataset_config: null
+    train_split: train
+    val_split: null
+    format_kind: instruction_output
+    train_bytes: 15728640
+    val_bytes: 524288
+    prompt: "Write a Python function to compute the sum of a list.\ndef "
