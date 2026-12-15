@@ -1,5 +1,7 @@
 # Predictive Spring Architecture (`spring_cell`)
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/naoufelbvb2-arch/next-model-c-/blob/main/notebooks/colab_level6b.ipynb)
+
 Zero-backpropagation continual learning built around 3-state elastic springs `(w, w0, k)`, local Predictive Coding (PC) inference, serialized dormant pools, Thresholded Top-K routing, and coupled selective temporal gates.
 
 ## Architecture Tiers
@@ -32,6 +34,12 @@ OMP_NUM_THREADS=1 pytest -v
 ```
 
 On Windows PowerShell 5.1, prefix commands with `$env:OMP_NUM_THREADS="1";` instead of `OMP_NUM_THREADS=1`.
+
+## Colab Pro (A100) & Google Drive Workspace
+
+- Launch [`notebooks/colab_level6b.ipynb`](notebooks/colab_level6b.ipynb) via the **Open in Colab** badge above (or reopen `/content/drive/MyDrive/SpringCell_Colab/notebooks/colab_level6b.ipynb` directly from Google Drive after the first sync).
+- Code clones/pulls into fast local SSD (`/content/spring_cell`), while all checkpoints, `state.json`, `metrics.json`, and `profiler_summary.txt` persist in `/content/drive/MyDrive/SpringCell_Colab/runs/<run_name>` with `--resume`.
+- For private repositories, set `GITHUB_TOKEN` in the Colab environment (e.g., via Colab Secrets) before running Cell 2.
 
 ## Documentation
 

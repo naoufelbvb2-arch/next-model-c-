@@ -206,7 +206,7 @@ def test_L6B_04_atomic_resume_after_interruption(tmp_path: Path) -> None:
 
 
 def test_L6B_05_colab_notebook_valid_json() -> None:
-    """Verify `notebooks/colab_level6b.ipynb` is valid nbformat 4 JSON with required cells and zero local OS paths."""
+    """Verify `notebooks/colab_level6b.ipynb` & `README.md` wire real GitHub + Drive persistence cleanly."""
     assert COLAB_NOTEBOOK.exists()
     nb = json.loads(COLAB_NOTEBOOK.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
@@ -215,12 +215,27 @@ def test_L6B_05_colab_notebook_valid_json() -> None:
     all_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
     assert "nvidia-smi" in all_src
     assert "drive.mount" in all_src
+    assert "/content/drive/MyDrive/SpringCell_Colab" in all_src
+    assert "/content/spring_cell" in all_src
+    assert "naoufelbvb2-arch/next-model-c-" in all_src
+    assert "GITHUB_TOKEN" in all_src
     assert "datasets" in all_src and "pyyaml" in all_src
     assert "experiments/configs/smoke_1m_v6.yaml" in all_src
     assert "experiments/configs/scale_10m_v6.yaml" in all_src
+    assert "{DRIVE_RUNS}/smoke_1m_v6" in all_src and "{DRIVE_RUNS}/scale_10m_v6" in all_src
+    assert 'Path(DRIVE_RUNS) / "scale_10m_v6"' in all_src
     assert "--resume" in all_src
     assert "metrics.json" in all_src and "profiler_summary.txt" in all_src
 
-    # Reject any hardcoded Windows or user-specific local paths
+    # Reject placeholder GitHub URLs, credentials in URLs, and hardcoded local OS paths
+    for forbidden in ("YOUR_ORG", "<your-org>", "<owner>", "<repo>", "@github.com", "C:/Users", "/Users/"):
+        assert forbidden not in all_src
     assert re.search(r"[A-Za-z]:\\", all_src) is None
-    assert "C:/Users" not in all_src and "/Users/" not in all_src
+
+    # Confirm README.md Colab badge matches the exact GitHub repo & Drive workspace
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert (
+        "https://colab.research.google.com/github/naoufelbvb2-arch/next-model-c-/blob/main/notebooks/colab_level6b.ipynb"
+        in readme_text
+    )
+    assert "/content/drive/MyDrive/SpringCell_Colab" in readme_text
