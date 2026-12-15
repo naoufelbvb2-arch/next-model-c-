@@ -2,9 +2,9 @@
 
 **Rule of truth:** Code in `src/spring_cell/` and `tests/` is authoritative. Historical spec files in `docs/specs/` and `docs/archive/` are preserved verbatim; any verified divergence from locked code is recorded in Section 3 below.
 
-## 1. Canonical Level Map (`276` Tests Total)
+## 1. Canonical Level Map (`308` Tests Total)
 
-| Level | Locked Version *(also ckpt schema, 5A–5C)* | Status | Source Files (`src/spring_cell/`) | Tests (`tests/`) | Canonical Spec |
+| Level | Locked Version *(also ckpt schema, 5A–6A)* | Status | Source Files (`src/spring_cell/`) | Tests (`tests/`) | Canonical Spec |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **1** | `1.1.0-locked` | Frozen | `activations.py`, `types.py`, `config.py`, `cell.py` *(exported via `__init__.py`)* | `test_contracts.py` (44), `test_invariants.py` (8), `test_continual_cell.py` (1) — **53** | [`docs/specs/level1_predictive_spring_cell_spec.md`](specs/level1_predictive_spring_cell_spec.md) |
 | **2** | `2.5.0-locked` | Frozen | `network_types.py`, `network_config.py`, `layer.py`, `controller.py`, `network.py` *(exported via `__init__.py`)* | `test_level2_contracts.py` (54), `test_level2_invariants.py` (8), `test_level2_continual.py` (1) — **63** | [`docs/specs/level2_predictive_spring_network_spec.md`](specs/level2_predictive_spring_network_spec.md) |
@@ -14,6 +14,7 @@
 | **5A** | `5.0.0-locked` | Frozen | `language_vocab.py`, `language_config.py`, `language_layer.py`, `language_network.py` | `test_level5a_contracts.py` (23), `test_level5a_invariants.py` (6), `test_level5a_continual.py` (1) — **30** | [`docs/specs/level5a_language_spring_spec.md`](specs/level5a_language_spring_spec.md) |
 | **5B** | `5.2.1-locked` | Frozen | `deep_selective_config.py`, `deep_selective_layer.py`, `deep_selective_network.py` | `test_level5b_contracts.py` (32), `test_level5b_invariants.py` (6), `test_level5b_continual.py` (1) — **39** | [`docs/specs/level5b_deep_selective_spec.md`](specs/level5b_deep_selective_spec.md) |
 | **5C** | `5.3.2-locked` | Frozen baseline | `torch_realtext_tokenizer.py`, `torch_realtext_config.py`, `torch_realtext_layer.py`, `torch_realtext_network.py` | `test_level5c_contracts.py` (23), `test_level5c_invariants.py` (6), `test_level5c_continual.py` (1) — **30** | [`docs/specs/level5c_torch_realtext_spec.md`](specs/level5c_torch_realtext_spec.md) |
+| **6A** | `6.0.0-locked` | Active core | `v6/__init__.py`, `v6/config.py`, `v6/springs.py`, `v6/hourglass.py`, `v6/gated_delta.py`, `v6/spring_moe.py`, `v6/network.py` | `test_level6a_contracts.py` (25), `test_level6a_invariants.py` (6), `test_level6a_continual.py` (1) — **32** | [`docs/specs/level6a_v6_core_spec.md`](specs/level6a_v6_core_spec.md) |
 
 ## 2. Archived Drafts & Duplicates (`docs/archive/`)
 
@@ -26,6 +27,7 @@
 | [`docs/archive/4b_top_k.md`](archive/4b_top_k.md) | Superseded `4.2.0-locked` draft (`top_k=8`, `[5,32,1]`, names nonexistent `TemporalPredictiveSpringNetwork`) | `docs/specs/level4b_topk_shared_head_spec.md` (`4.3.1-locked`) |
 | [`docs/archive/5b.md`](archive/5b.md) | Superseded `5.1.0-locked` draft (`alpha_0=(0.75..0.08)`, pre-`gate_lr_mult`/`upper_w_gain`/`N_eff`) | `docs/specs/level5b_deep_selective_spec.md` (`5.2.1-locked`) |
 | [`docs/archive/5c_pytorch.md`](archive/5c_pytorch.md) | Superseded `5.3.0-locked` draft (pre-`sigma_e=0.035`, Zero-Gate Full-Rank Silent Wake, Physical Gate Spring) | `docs/specs/level5c_torch_realtext_spec.md` (`5.3.2-locked`) |
+| [`docs/archive/6a_spring_pc_v6_0_0_locked.md`](archive/6a_spring_pc_v6_0_0_locked.md) | Byte-identical duplicate of locked Level 6A upload | `docs/specs/level6a_v6_core_spec.md` (`6.0.0-locked`) |
 
 ## 3. Verified Spec & Docstring Errata
 
@@ -40,3 +42,4 @@
 | `src/spring_cell/network_config.py:1, 138` & `temporal_{config,layer,network}.py` | Docstrings say `v2.0.0-locked` (`network_config.py:1, 138`) and `v4.0.0-locked` (`temporal_config.py:1`, `temporal_layer.py:3`, `temporal_network.py:3, 36`). | Locked releases are `2.5.0-locked` and `4.1.0-locked`. |
 | `src/spring_cell/deep_selective_config.py:51` | Docstring cites `level5b_deep_selective_spec.md`. | Canonical file now lives at `docs/specs/level5b_deep_selective_spec.md`. |
 | `src/spring_cell/torch_realtext_config.py:33` | Defines 63 total fields (59 inherited via 6-level MRO + 4 new: `embed_dim`, `proj_seed`, `device`, `dtype`). | 8 inherited fields (`theta_z`, `sigma_init`, `activation`, `selectivity_mode`, `lambda_bank`, `lambda_ctx`, `w_init_gain`, `ce_eps`) are unused at runtime in Level 5C (`activation` hardcodes `tanh`). |
+| `docs/specs/level6a_v6_core_spec.md:42` | Mentions an `L_min = 1` boundary exception on whitespace/newlines. | Locked code (`src/spring_cell/v6/hourglass.py:682-686`) enforces `l_curr >= cfg.patch_l_min` on newlines and `max(3, cfg.patch_l_min)` on whitespace delimiters to guarantee overflow-free `c_cap = max(1, 1 + (T - 1) // L_min)` without host sync. |
