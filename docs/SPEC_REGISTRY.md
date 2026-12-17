@@ -2,7 +2,7 @@
 
 **Rule of truth:** Code in `src/spring_cell/` and `tests/` is authoritative. Historical spec files in `docs/specs/` and `docs/archive/` are preserved verbatim; any verified divergence from locked code is recorded in Section 3 below.
 
-## 1. Canonical Level Map (`324` Tests Total)
+## 1. Canonical Level Map (`328` Tests Total)
 
 | Level | Locked Version *(also schema, 5A–6B)* | Status | Source Files (`src/spring_cell/` for 1–6A; `experiments/` for 6B) | Tests (`tests/`) | Canonical Spec |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -14,8 +14,9 @@
 | **5A** | `5.0.0-locked` | Frozen | `language_vocab.py`, `language_config.py`, `language_layer.py`, `language_network.py` | `test_level5a_contracts.py` (23), `test_level5a_invariants.py` (6), `test_level5a_continual.py` (1) — **30** | [`docs/specs/level5a_language_spring_spec.md`](specs/level5a_language_spring_spec.md) |
 | **5B** | `5.2.1-locked` | Frozen | `deep_selective_config.py`, `deep_selective_layer.py`, `deep_selective_network.py` | `test_level5b_contracts.py` (32), `test_level5b_invariants.py` (6), `test_level5b_continual.py` (1) — **39** | [`docs/specs/level5b_deep_selective_spec.md`](specs/level5b_deep_selective_spec.md) |
 | **5C** | `5.3.2-locked` | Frozen baseline | `torch_realtext_tokenizer.py`, `torch_realtext_config.py`, `torch_realtext_layer.py`, `torch_realtext_network.py` | `test_level5c_contracts.py` (23), `test_level5c_invariants.py` (6), `test_level5c_continual.py` (1) — **30** | [`docs/specs/level5c_torch_realtext_spec.md`](specs/level5c_torch_realtext_spec.md) |
-| **6A** | `6.0.0-locked` | Active core | `v6/__init__.py`, `v6/config.py`, `v6/springs.py`, `v6/hourglass.py`, `v6/gated_delta.py`, `v6/spring_moe.py`, `v6/network.py` | `test_level6a_contracts.py` (35), `test_level6a_invariants.py` (6), `test_level6a_continual.py` (1) — **42** | [`docs/specs/level6a_v6_core_spec.md`](specs/level6a_v6_core_spec.md) |
+| **6A** | `6.0.0-locked` | Active core | `v6/__init__.py`, `v6/config.py`, `v6/springs.py`, `v6/hourglass.py`, `v6/gated_delta.py`, `v6/spring_moe.py`, `v6/network.py`, `v6/triton_kernels.py` | `test_level6a_contracts.py` (35), `test_level6a_invariants.py` (6), `test_level6a_continual.py` (1) — **42** | [`docs/specs/level6a_v6_core_spec.md`](specs/level6a_v6_core_spec.md) |
 | **6B** | `6.1.0-locked` | Active harness | `experiments/{__init__,config,datasets,adapters,telemetry,runner}.py`, `experiments/configs/{smoke_1m_v6,scale_10m_v6}.yaml`, `notebooks/colab_level6b.ipynb` | `test_level6b_workflow.py` (6) — **6** | [`docs/specs/level6b_experiment_workflow_spec.md`](specs/level6b_experiment_workflow_spec.md) |
+| **6C** | `6.2.0-locked` | Active Triton accel | `v6/triton_kernels.py` *(wired into `v6/{config,gated_delta,hourglass,network,spring_moe,__init__}.py` & `experiments/{adapters,runner}.py`)* | `test_level6c_triton_contracts.py` (4; `test_L6C_04` CUDA+Triton) — **4** | [`docs/specs/level6c_triton_kernels_spec.md`](specs/level6c_triton_kernels_spec.md) |
 
 ## 2. Archived Drafts & Duplicates (`docs/archive/`)
 
@@ -30,6 +31,7 @@
 | [`docs/archive/5c_pytorch.md`](archive/5c_pytorch.md) | Superseded `5.3.0-locked` draft (pre-`sigma_e=0.035`, Zero-Gate Full-Rank Silent Wake, Physical Gate Spring) | `docs/specs/level5c_torch_realtext_spec.md` (`5.3.2-locked`) |
 | [`docs/archive/6a_spring_pc_v6_0_0_locked.md`](archive/6a_spring_pc_v6_0_0_locked.md) | Byte-identical duplicate of locked Level 6A upload | `docs/specs/level6a_v6_core_spec.md` (`6.0.0-locked`) |
 | [`docs/archive/6b_colab_a100_v6_1_0_locked.md`](archive/6b_colab_a100_v6_1_0_locked.md) | Byte-identical duplicate of locked Level 6B upload | `docs/specs/level6b_experiment_workflow_spec.md` (`6.1.0-locked`) |
+| [`docs/archive/6c_triton_v6_2_0_locked.md`](archive/6c_triton_v6_2_0_locked.md) | Byte-identical duplicate of locked Level 6C upload | `docs/specs/level6c_triton_kernels_spec.md` (`6.2.0-locked`) |
 
 ## 3. Verified Spec & Docstring Errata
 

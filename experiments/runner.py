@@ -25,6 +25,7 @@ from .adapters import (
     resolve_compute_dtype,
     resolve_device,
     run_cuda_smoke_check,
+    run_triton_parity_and_speed_gate,
 )
 from .config import EXPERIMENT_SCHEMA_VERSION, ExperimentConfig
 from .datasets import HFByteStream, OfflineSyntheticStream, PhaseDataset, pack_tokens_to_batches
@@ -145,15 +146,25 @@ def run_experiment(
     resolved_dt = resolve_compute_dtype(eff_cfg.compute_dtype, resolved_dev)
     cfg_hash = _config_sha256(eff_cfg)
 
-    # 1. Mandatory pre-training CUDA Smoke & Parity Gate when running on GPU
+    # 1. Mandatory pre-training CUDA Smoke & Triton Parity/Speed Gates when running on GPU
     cuda_smoke = run_cuda_smoke_check(device=resolved_dev, compute_dtype=resolved_dt)
+    triton_gate = run_triton_parity_and_speed_gate(device=resolved_dev, compute_dtype=resolved_dt)
     smoke_status = (
         "passed"
         if cuda_smoke.get("ran") and cuda_smoke.get("passed")
         else ("failed" if cuda_smoke.get("ran") else str(cuda_smoke.get("reason", "skipped")))
     )
+    if triton_gate.get("ran"):
+        triton_status = (
+            f"passed ({triton_gate['speedup_x']:.2f}x | "
+            f"pt={triton_gate['pytorch_ms_per_step']:.1f}ms -> tri={triton_gate['triton_ms_per_step']:.1f}ms | "
+            f"{triton_gate['triton_bytes_per_sec']:.0f} B/s)"
+        )
+    else:
+        triton_status = str(triton_gate.get("reason", "skipped"))
     print(
-        f"[{eff_cfg.name}] device={resolved_dev} dtype={resolved_dt} cuda_smoke={smoke_status}",
+        f"[{eff_cfg.name}] device={resolved_dev} dtype={resolved_dt} "
+        f"cuda_smoke={smoke_status} triton_gate={triton_status}",
         flush=True,
     )
 
@@ -179,6 +190,7 @@ def run_experiment(
             if not ckpt_path.exists():
                 raise FileNotFoundError(f"Cannot --resume: checkpoint {ckpt_path} not found.")
             model = load_model_checkpoint(eff_cfg, ckpt_path)
+        state.setdefault("triton_gate", triton_gate)
     else:
         model = build_model(eff_cfg)
         state = {
@@ -199,6 +211,7 @@ def run_experiment(
             "hot_plug_max_diff": None,
             "profiler": {"ran": False, "top_ops": []},
             "cuda_smoke": cuda_smoke,
+            "triton_gate": triton_gate,
             "last_checkpoint": None,
         }
 
@@ -408,6 +421,7 @@ def run_experiment(
         "offline_smoke": offline_smoke,
         "parameter_breakdown": model.parameter_breakdown(),
         "cuda_smoke": state["cuda_smoke"],
+        "triton_gate": state.get("triton_gate", triton_gate),
         "phase_names": [p.name for p in eff_cfg.phases],
         "bpb_init": state["bpb_init"],
         "val_bpb_matrix": state["val_bpb_matrix"],

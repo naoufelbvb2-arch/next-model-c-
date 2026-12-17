@@ -116,7 +116,7 @@ def test_L6A_01_math_parity_and_dual_ast_guard() -> None:
     # Part A: Dual AST Guard across ALL 7 files in src/spring_cell/v6/
     v6_dir = Path(__file__).resolve().parent.parent / "src" / "spring_cell" / "v6"
     v6_files = sorted(v6_dir.glob("*.py"))
-    assert len(v6_files) == 7
+    assert len(v6_files) == 8
 
     forbidden_autograd = {"backward", "autograd", "Parameter", "Module", "requires_grad_"}
     forbidden_sync = {"item", "cpu", "numpy", "tolist", "nonzero"}

@@ -1,9 +1,10 @@
-"""Model-agnostic `BenchmarkModel` adapter, `SpringV6Adapter`, auto-precision & CUDA smoke gate (`v6.1.0-locked`)."""
+"""Model-agnostic `BenchmarkModel` adapter, `SpringV6Adapter`, auto-precision & CUDA/Triton gates (`v6.2.0-locked`)."""
 
 from __future__ import annotations
 
 import math
 import tempfile
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
@@ -11,7 +12,17 @@ from typing import Any
 
 import torch
 
-from spring_cell.v6 import PAD_ID, ByteStreamTokenizer, SpringV6Config, SpringV6Network
+from spring_cell.v6 import (
+    BYTE_OFFSET,
+    PAD_ID,
+    ByteStreamTokenizer,
+    SpringV6Config,
+    SpringV6Network,
+    is_triton_available,
+    l2_normalize_with_radius,
+    triton_implicit_euler_spring_update,
+    triton_surprise_patcher_fwd,
+)
 
 from .config import ExperimentConfig
 
@@ -262,4 +273,401 @@ def run_cuda_smoke_check(device: str = "cuda", compute_dtype: str = "auto") -> d
         "train_bpb": bpb_val,
         "cuda_cpu_cuda_ckpt_diff": ckpt_diff,
         "cuda_hot_plug_diff": hp_diff,
+    }
+
+
+def _tensor_diff_and_cosine(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float, float]:
+    """Return `(raw_max_abs_diff, scale_normalized_max_diff, cosine_similarity)` in `float64` with finite check."""
+    a64 = a.detach().to(torch.float64).reshape(-1)
+    b64 = b.detach().to(torch.float64).reshape(-1)
+    if not (torch.isfinite(a64).all().item() and torch.isfinite(b64).all().item()):
+        raise RuntimeError("Non-finite value detected during Triton parity check.")
+    if a64.numel() == 0:
+        return 0.0, 0.0, 1.0
+    max_diff = float((a64 - b64).abs().max().item())
+    max_abs = max(float(a64.abs().max().item()), float(b64.abs().max().item()), 1.0)
+    norm_diff = max_diff / max_abs
+    na = float(torch.linalg.vector_norm(a64).item())
+    nb = float(torch.linalg.vector_norm(b64).item())
+    if na < 1e-12 and nb < 1e-12:
+        cos = 1.0
+    elif na < 1e-12 or nb < 1e-12:
+        cos = 0.0
+    else:
+        cos = float(torch.dot(a64, b64).item() / (na * nb))
+    return max_diff, norm_diff, cos
+
+
+def _check_triton_parity_for_dtype(
+    device: str,
+    dt_str: str,
+    *,
+    _triton_mode: str = "on",
+) -> dict[str, Any]:
+    """Verify exact kernel-by-kernel & full `train_chunk` parity (`use_triton='off'` vs `_triton_mode`) for `dt_str`."""
+    is_fp32 = dt_str == "float32"
+    max_diff_tol = 1e-5 if is_fp32 else 2e-2
+    min_cos_tol = 0.9999
+
+    cfg_off = SpringV6Config.preset_mini(
+        device=device, compute_dtype=dt_str, sub_chunk_size=8, use_triton="off"
+    )
+    cfg_on = SpringV6Config.preset_mini(
+        device=device, compute_dtype=dt_str, sub_chunk_size=8, use_triton=_triton_mode
+    )
+    net_off = SpringV6Network(cfg_off, seed=20266201)
+    net_on = SpringV6Network(cfg_on, seed=20266201)
+    dev = net_off.device
+    dt = cfg_off.torch_compute_dtype
+
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(20266202)
+    b_size, seq_len = 4, 40
+    # Padded multi-length byte batch (40, 35, 29, 22) exercising <PAD>, newlines/spaces, and partial sub-chunks
+    tokens = torch.randint(
+        BYTE_OFFSET + 32, BYTE_OFFSET + 123, (b_size, seq_len), generator=gen, device=dev, dtype=torch.long
+    )
+    tokens[:, 10] = BYTE_OFFSET + ord("\n")
+    tokens[:, 20] = BYTE_OFFSET + ord(" ")
+    tokens[1, 35:] = PAD_ID
+    tokens[2, 29:] = PAD_ID
+    tokens[3, 22:] = PAD_ID
+    inp = tokens[:, :-1]
+    pad_mask = inp == PAD_ID
+
+    worst_diff = 0.0
+    worst_raw_diff = 0.0
+    worst_cos = 1.0
+
+    def _record(a: torch.Tensor, b: torch.Tensor, label: str) -> None:
+        nonlocal worst_diff, worst_raw_diff, worst_cos
+        raw_md, norm_md, cs = _tensor_diff_and_cosine(a, b)
+        # float32 uses strict raw absolute diff (<1e-5); bf16 uses scale-aware diff (<2e-2 * max(1, |x|)) + cos > 0.9999
+        # so RMSNorm-amplified values |x|~4 (1 bf16 ULP = 0.03125) never trigger false failures.
+        eff_md = raw_md if is_fp32 else norm_md
+        worst_diff = max(worst_diff, eff_md)
+        worst_raw_diff = max(worst_raw_diff, raw_md)
+        worst_cos = min(worst_cos, cs)
+        if eff_md >= max_diff_tol or ((not is_fp32) and cs <= min_cos_tol):
+            raise RuntimeError(
+                f"Triton parity failed [{dt_str} / {label}]: eff_diff={eff_md:.3e} (raw={raw_md:.3e}, tol<{max_diff_tol:.1e}), "
+                f"cos={cs:.6f} (tol>{min_cos_tol:.6f})."
+            )
+
+    # 1. Kernel #1: PredictiveGatedDeltaLayer fwd + bwd at BOTH d_head=32 (preset_1m) AND d_head=64 (preset_10m)
+    gd_len = 20
+    v_gd = torch.ones((b_size, gd_len), device=dev, dtype=torch.bool)
+    v_gd[1, 16:] = False
+    v_gd[2, 5:8] = False
+    v_gd[3, 12:] = False
+    x_gd = torch.randn((b_size, gd_len, cfg_off.d_model), generator=gen, device=dev, dtype=dt) * 0.25
+    gy_gd = torch.randn((b_size, gd_len, cfg_off.d_model), generator=gen, device=dev, dtype=dt) * 0.25
+    net_off.blocks[0].gd.reset_state(b_size, dt)
+    net_on.blocks[0].gd.reset_state(b_size, dt)
+    y_gd_off, c_gd_off = net_off.blocks[0].gd.forward(x_gd, v_gd, dt, mutate_state=True)
+    y_gd_on, c_gd_on = net_on.blocks[0].gd.forward(x_gd, v_gd, dt, mutate_state=True)
+    _record(y_gd_off, y_gd_on, "gated_delta_d32.y")
+    _record(c_gd_off["s_ckpts"], c_gd_on["s_ckpts"], "gated_delta_d32.s_ckpts")
+    _record(net_off.blocks[0].gd.S, net_on.blocks[0].gd.S, "gated_delta_d32.S_final")
+    gx_off, gw_off = net_off.blocks[0].gd.backward_local(gy_gd, c_gd_off, apply_token_clip=False)
+    gx_on, gw_on = net_on.blocks[0].gd.backward_local(gy_gd, c_gd_off, apply_token_clip=False)
+    _record(gx_off, gx_on, "gated_delta_d32.grad_x")
+    for k_name in ("W_q", "W_k", "W_u", "W_o", "W_gamma", "W_beta"):
+        _record(gw_off[k_name], gw_on[k_name], f"gated_delta_d32.grad_{k_name}")
+
+    # Exercise preset_10m head geometry (d_head=64, BLOCK_D=64, num_warps=8)
+    cfg64_off = SpringV6Config.preset_mini(
+        device=device, compute_dtype=dt_str, depth=1, d_model=64, n_heads=1, d_head=64, sub_chunk_size=8, use_triton="off"
+    )
+    cfg64_on = SpringV6Config.preset_mini(
+        device=device, compute_dtype=dt_str, depth=1, d_model=64, n_heads=1, d_head=64, sub_chunk_size=8, use_triton=_triton_mode
+    )
+    net64_off = SpringV6Network(cfg64_off, seed=20266205)
+    net64_on = SpringV6Network(cfg64_on, seed=20266205)
+    net64_off.blocks[0].gd.reset_state(b_size, dt)
+    net64_on.blocks[0].gd.reset_state(b_size, dt)
+    y64_off, c64_off = net64_off.blocks[0].gd.forward(x_gd, v_gd, dt, mutate_state=True)
+    y64_on, c64_on = net64_on.blocks[0].gd.forward(x_gd, v_gd, dt, mutate_state=True)
+    _record(y64_off, y64_on, "gated_delta_d64.y")
+    _record(net64_off.blocks[0].gd.S, net64_on.blocks[0].gd.S, "gated_delta_d64.S_final")
+    gx64_off, gw64_off = net64_off.blocks[0].gd.backward_local(gy_gd, c64_off, apply_token_clip=False)
+    gx64_on, gw64_on = net64_on.blocks[0].gd.backward_local(gy_gd, c64_off, apply_token_clip=False)
+    _record(gx64_off, gx64_on, "gated_delta_d64.grad_x")
+    _record(gw64_off["W_gamma"], gw64_on["W_gamma"], "gated_delta_d64.grad_W_gamma")
+
+    # 2. Kernel #2: _CausalByteBackbone Gated-EMA fwd + bwd parity (check pre-norm h_seq + post-norm h_norm)
+    net_off.encoder.backbone.reset_state(b_size, dt)
+    net_on.encoder.backbone.reset_state(b_size, dt)
+    h_bb_off, c_bb_off = net_off.encoder.backbone.forward(inp, pad_mask, dt, mutate_state=True)
+    h_bb_on, c_bb_on = net_on.encoder.backbone.forward(inp, pad_mask, dt, mutate_state=True)
+    _record(c_bb_off["h_seq"], c_bb_on["h_seq"], "gated_ema.h_seq")
+    _record(c_bb_off["h_prev_seq"], c_bb_on["h_prev_seq"], "gated_ema.h_prev")
+    _record(net_off.encoder.backbone.h_rec, net_on.encoder.backbone.h_rec, "gated_ema.h_final")
+    _record(h_bb_off, h_bb_on, "gated_ema.h_norm")
+
+    gh_bb = torch.randn((b_size, seq_len - 1, cfg_off.d_byte), generator=gen, device=dev, dtype=dt) * 0.1
+    e_ema = torch.tensor(0.42, device=dev, dtype=torch.float32)
+    gate_one = torch.tensor(1.0, device=dev, dtype=torch.float32)
+    net_off.encoder.backbone.backward_and_update(gh_bb, c_bb_off, 0.02, e_ema, 0.5, None, gate_one)
+    net_on.encoder.backbone.backward_and_update(gh_bb, c_bb_off, 0.02, e_ema, 0.5, None, gate_one)
+    _record(net_off.encoder.backbone.W_u.W, net_on.encoder.backbone.W_u.W, "gated_ema.W_u")
+    _record(net_off.encoder.backbone.W_g.W, net_on.encoder.backbone.W_g.W, "gated_ema.W_g")
+
+    # 3A. Kernel #3A: Sliding Context EMA parity via network._compute_sliding_context
+    zp_in = torch.randn((b_size, gd_len, cfg_off.d_model), generator=gen, device=dev, dtype=dt) * 0.25
+    sp_in = torch.randn((b_size, gd_len, cfg_off.sketch_dim), generator=gen, device=dev, dtype=dt) * 0.25
+    net_off.reset_state(b_size)
+    net_on.reset_state(b_size)
+    c_ctx_off = net_off._compute_sliding_context(zp_in, sp_in, v_gd, mutate_state=True)
+    c_ctx_on = net_on._compute_sliding_context(zp_in, sp_in, v_gd, mutate_state=True)
+    _record(c_ctx_off, c_ctx_on, "sliding_ctx.c_seq")
+    _record(net_off.ctx_ema, net_on.ctx_ema, "sliding_ctx.c_final")
+
+    # 3B. Kernel #3B: Surprise Patcher exact float64 boundary + segment mean + all 5 streaming carry states
+    net_off.encoder.reset_state(b_size, dt)
+    net_on.encoder.reset_state(b_size, dt)
+    sk_in, _ = net_off.encoder.sketch.compute_sequence(inp, pad_mask, net_off.encoder.prev_byte_id)
+    init_pacc = net_off.encoder.patch_acc.clone()
+    init_sacc = net_off.encoder.patch_sketch_acc.clone()
+    init_plen = net_off.encoder.patch_len.clone()
+    init_pent = net_off.encoder.prev_entropy.clone()
+    init_pdel = net_off.encoder.prev_was_delim.clone()
+    enc_ref = net_off.encoder.forward(inp, pad_mask, dt, mutate_state=True)
+    c_cap = int(enc_ref["z_patches"].shape[1])
+    if _triton_mode == "on":
+        theta_t = net_off.encoder.ema_entropy_mean + cfg_off.entropy_kappa * torch.sqrt(
+            net_off.encoder.ema_entropy_var.clamp(min=1e-6)
+        )
+        is_delim = net_off.encoder._delim_lookup.index_select(0, inp.reshape(-1)).reshape(b_size, seq_len - 1)
+        (
+            bm_t,
+            cc_t,
+            zm_t,
+            sm_t,
+            lc_t,
+            fin_pacc_t,
+            fin_sacc_t,
+            fin_plen_t,
+            fin_pent_t,
+            fin_pdel_t,
+        ) = triton_surprise_patcher_fwd(
+            enc_ref["entropies"],
+            inp,
+            pad_mask,
+            is_delim,
+            enc_ref["h_norm"],
+            sk_in,
+            theta_t,
+            init_pacc,
+            init_sacc,
+            init_plen,
+            init_pent,
+            init_pdel,
+            patch_l_min=cfg_off.patch_l_min,
+            patch_l_max=cfg_off.patch_l_max,
+            entropy_delta=cfg_off.entropy_delta,
+            newline_id=net_off.encoder._newline_id,
+        )
+        slot_t = (cc_t - 1).clamp(min=0, max=c_cap - 1)
+        b_valid_t = bm_t & (cc_t <= c_cap)
+        sk_norm_t, _ = l2_normalize_with_radius(sm_t, cfg_off.l2_norm_eps)
+        sk_patches_t = torch.zeros((b_size, c_cap, cfg_off.sketch_dim), device=dev, dtype=dt, requires_grad=False)
+        sk_patches_t.scatter_add_(
+            1,
+            slot_t.unsqueeze(-1).expand(-1, -1, cfg_off.sketch_dim),
+            torch.where(b_valid_t.unsqueeze(-1), sk_norm_t, 0.0),
+        )
+    else:
+        enc_on = net_on.encoder.forward(inp, pad_mask, dt, mutate_state=True)
+        b_valid_t = enc_on["b_mask"]
+        slot_t = enc_on["slot_idx"]
+        zm_t = enc_on["z_mean_seq"]
+        lc_t = enc_on["l_close_seq"]
+        sk_patches_t = enc_on["sketch_patches"]
+        fin_pacc_t = net_on.encoder.patch_acc
+        fin_sacc_t = net_on.encoder.patch_sketch_acc
+        fin_plen_t = net_on.encoder.patch_len
+        fin_pent_t = net_on.encoder.prev_entropy
+        fin_pdel_t = net_on.encoder.prev_was_delim
+
+    bmask_diff = int((b_valid_t ^ enc_ref["b_mask"]).sum().item())
+    slot_diff = int((slot_t - enc_ref["slot_idx"]).abs().max().item())
+    plen_diff = int((fin_plen_t - net_off.encoder.patch_len).abs().max().item())
+    pdel_diff = int((fin_pdel_t ^ net_off.encoder.prev_was_delim).sum().item())
+    patch_idx_diff = bmask_diff + slot_diff + plen_diff + pdel_diff
+    if patch_idx_diff != 0:
+        raise RuntimeError(
+            f"Triton surprise patcher mismatch [{dt_str}]: b_mask={bmask_diff}, slot={slot_diff}, "
+            f"plen={plen_diff}, pdel={pdel_diff}."
+        )
+    _record(enc_ref["z_mean_seq"], zm_t, "surprise_patcher.z_mean")
+    _record(enc_ref["sketch_patches"], sk_patches_t, "surprise_patcher.sketch_patches")
+    _record(enc_ref["l_close_seq"], lc_t, "surprise_patcher.l_close")
+    _record(net_off.encoder.patch_acc, fin_pacc_t, "surprise_patcher.final_patch_acc")
+    _record(net_off.encoder.patch_sketch_acc, fin_sacc_t, "surprise_patcher.final_sketch_acc")
+    _record(net_off.encoder.prev_entropy, fin_pent_t, "surprise_patcher.final_prev_entropy")
+
+    # 3C. Kernel #3C: Implicit Euler Fused Spring Update (active + zero-gate + k_update_gate + non-quartic shield)
+    if is_fp32:
+        exp_off = net_off.blocks[0].moe.shared_expert
+        exp_on = net_on.blocks[0].moe.shared_expert
+        k_init_1 = torch.rand(exp_off.W1.K.shape, generator=gen, device=dev, dtype=torch.float32) * 0.6
+        u_init_1 = torch.rand(exp_off.W1.U.shape, generator=gen, device=dev, dtype=torch.float32) * 0.2
+        k_init_2 = torch.rand(exp_off.W2.K.shape, generator=gen, device=dev, dtype=torch.float32) * 0.6
+        u_init_2 = torch.rand(exp_off.W2.U.shape, generator=gen, device=dev, dtype=torch.float32) * 0.2
+        exp_off.W1.K.copy_(k_init_1)
+        exp_on.W1.K.copy_(k_init_1)
+        exp_off.W1.U.copy_(u_init_1)
+        exp_on.W1.U.copy_(u_init_1)
+        exp_off.W2.K.copy_(k_init_2)
+        exp_on.W2.K.copy_(k_init_2)
+        exp_off.W2.U.copy_(u_init_2)
+        exp_on.W2.U.copy_(u_init_2)
+
+        exp_grads = {
+            "W1": torch.randn(exp_off.W1.W.shape, generator=gen, device=dev, dtype=torch.float32) * 0.5,
+            "b1": torch.randn(exp_off.b1.b.shape, generator=gen, device=dev, dtype=torch.float32) * 0.5,
+            "W2": torch.randn(exp_off.W2.W.shape, generator=gen, device=dev, dtype=torch.float32) * 0.5,
+            "b2": torch.randn(exp_off.b2.b.shape, generator=gen, device=dev, dtype=torch.float32) * 0.5,
+        }
+        act_x_sp = torch.rand((exp_off.W1.in_dim,), generator=gen, device=dev, dtype=torch.float32)
+        act_h_sp = torch.rand((exp_off.W2.in_dim,), generator=gen, device=dev, dtype=torch.float32)
+        plast_sp = torch.tensor(0.6, device=dev, dtype=torch.float32)
+        exp_off.spring_update(
+            exp_grads, act_x_sp, act_h_sp, 0.02, e_ema, cfg_off, alpha_k_scale=0.5, plasticity_scale=plast_sp, update_gate=gate_one
+        )
+        exp_on.spring_update(
+            exp_grads, act_x_sp, act_h_sp, 0.02, e_ema, cfg_on, alpha_k_scale=0.5, plasticity_scale=plast_sp, update_gate=gate_one
+        )
+        for nm, a_t, b_t in (
+            ("spring.W1.W", exp_off.W1.W, exp_on.W1.W),
+            ("spring.W1.W0", exp_off.W1.W0, exp_on.W1.W0),
+            ("spring.W1.K", exp_off.W1.K, exp_on.W1.K),
+            ("spring.W1.U", exp_off.W1.U, exp_on.W1.U),
+            ("spring.W2.W", exp_off.W2.W, exp_on.W2.W),
+            ("spring.W2.K", exp_off.W2.K, exp_on.W2.K),
+        ):
+            _record(a_t, b_t, nm)
+
+        # Also exercise zero-gate invariance + non-quartic shield_power=2.0 + k_update_gate=0.5 when running Triton live
+        if _triton_mode == "on":
+            cfg_sh2 = SpringV6Config.preset_mini(device=device, compute_dtype="float32", shield_power=2.0, use_triton="on")
+            w_t = exp_off.W1.W.clone()
+            w0_t = exp_off.W1.W0.clone()
+            k_t = exp_off.W1.K.clone()
+            u_t = exp_off.W1.U.clone()
+            kgate_sp = torch.tensor(0.5, device=dev, dtype=torch.float32)
+            triton_implicit_euler_spring_update(
+                w_t, w0_t, k_t, u_t, exp_grads["W1"], act_x_sp, 0.02, e_ema, cfg_sh2,
+                alpha_k_scale=0.5, plasticity_scale=plast_sp, update_gate=gate_one, k_update_gate=kgate_sp,
+            )
+            exp_off.W1.spring_update(
+                exp_grads["W1"], act_x_sp, 0.02, e_ema, cfg_sh2,
+                alpha_k_scale=0.5, plasticity_scale=plast_sp, update_gate=gate_one, k_update_gate=kgate_sp,
+            )
+            _record(exp_off.W1.W0, w0_t, "spring_sh2.W0")
+            _record(exp_off.W1.K, k_t, "spring_sh2.K")
+
+            w_z0 = w_t.clone()
+            k_z0 = k_t.clone()
+            gate_zero = torch.tensor(0.0, device=dev, dtype=torch.float32)
+            triton_implicit_euler_spring_update(
+                w_t, w0_t, k_t, u_t, exp_grads["W1"], act_x_sp, 0.02, e_ema, cfg_sh2, update_gate=gate_zero
+            )
+            _record(w_z0, w_t, "spring_zero_gate.W")
+            _record(k_z0, k_t, "spring_zero_gate.K")
+
+    # 4. Full End-to-End `train_chunk` Parity (2 consecutive chunks on fresh identically seeded networks)
+    net_off2 = SpringV6Network(cfg_off, seed=20266203)
+    net_on2 = SpringV6Network(cfg_on, seed=20266203)
+    res_off = net_off2.train_chunk(tokens)
+    res_on = net_on2.train_chunk(tokens)
+    res_off2 = net_off2.train_chunk(tokens)
+    res_on2 = net_on2.train_chunk(tokens)
+    _record(res_off.ce_loss, res_on.ce_loss, "train_chunk_1.ce_loss")
+    if is_fp32:
+        _record(res_off2.ce_loss, res_on2.ce_loss, "train_chunk_2.ce_loss")
+    else:
+        # Verify chunk-2 bf16 outputs remain finite and weights agree closely (robust to rare hard-threshold bf16 flips)
+        if not (torch.isfinite(res_on2.ce_loss).all().item() and torch.isfinite(res_on2.bpb).all().item()):
+            raise RuntimeError("Triton bfloat16 train_chunk_2 produced non-finite loss/bpb.")
+    _record(net_off2.decoder.W_out.W, net_on2.decoder.W_out.W, "train_chunk_2.W_out")
+    _record(net_off2.blocks[0].gd.W_q.W, net_on2.blocks[0].gd.W_q.W, "train_chunk_2.gd.W_q")
+    _record(net_off2.blocks[0].moe.shared_expert.W1.W, net_on2.blocks[0].moe.shared_expert.W1.W, "train_chunk_2.moe.shared.W1")
+
+    return {
+        "max_diff": worst_diff,
+        "raw_max_diff": worst_raw_diff,
+        "min_cosine": worst_cos,
+        "patch_idx_diff": patch_idx_diff,
+    }
+
+
+def run_triton_parity_and_speed_gate(device: str = "cuda", compute_dtype: str = "auto") -> dict[str, Any]:
+    """Mandatory Level 6C CUDA parity (`float32 < 1e-5`, `bf16 cos > 0.9999`) & `preset_1m` speedup gate."""
+    if not device.startswith("cuda") or not torch.cuda.is_available():
+        return {"ran": False, "parity_passed": True, "reason": "cuda_unavailable"}
+    if not is_triton_available():
+        return {"ran": False, "parity_passed": True, "reason": "triton_unavailable"}
+
+    resolved_dt = resolve_compute_dtype(compute_dtype, device)
+    fp32_res = _check_triton_parity_for_dtype(device, "float32")
+
+    bf16_checked = False
+    bf16_min_cos: float | None = None
+    bf16_max_diff: float | None = None
+    bf16_raw_max_diff: float | None = None
+    try:
+        native_bf16 = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        native_bf16 = bool(torch.cuda.is_bf16_supported()) and torch.cuda.get_device_capability()[0] >= 8
+    if resolved_dt == "bfloat16" or native_bf16:
+        bf16_res = _check_triton_parity_for_dtype(device, "bfloat16")
+        bf16_checked = True
+        bf16_min_cos = float(bf16_res["min_cosine"])
+        bf16_max_diff = float(bf16_res["max_diff"])
+        bf16_raw_max_diff = float(bf16_res["raw_max_diff"])
+
+    # Speedup benchmark: preset_1m (B=16, T=256), 3 warmup + 10 timed steps (`use_triton="off"` vs `"on"`)
+    b_bench, t_bench = 16, 256
+    dev = torch.device(device)
+    g_bench = torch.Generator(device=dev)
+    g_bench.manual_seed(20266209)
+    bench_batch = torch.randint(BYTE_OFFSET + 32, BYTE_OFFSET + 123, (b_bench, t_bench), generator=g_bench, device=dev, dtype=torch.long)
+
+    def _bench_mode(mode: str) -> float:
+        cfg_b = SpringV6Config.preset_1m(device=device, compute_dtype=resolved_dt, use_triton=mode)
+        net_b = SpringV6Network(cfg_b, seed=20266210)
+        net_b.reset_state(batch_size=b_bench)
+        for _ in range(3):
+            net_b.train_chunk(bench_batch)
+        torch.cuda.synchronize(dev)
+        t0 = time.perf_counter()
+        for _ in range(10):
+            net_b.train_chunk(bench_batch)
+        torch.cuda.synchronize(dev)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0 / 10.0
+        del net_b
+        torch.cuda.empty_cache()
+        return elapsed_ms
+
+    pytorch_ms = _bench_mode("off")
+    triton_ms = _bench_mode("on")
+    speedup_x = pytorch_ms / max(triton_ms, 1e-9)
+    triton_bps = float(b_bench * (t_bench - 1)) / max(triton_ms / 1000.0, 1e-9)
+
+    return {
+        "ran": True,
+        "parity_passed": True,
+        "compute_dtype": resolved_dt,
+        "fp32_max_diff": float(fp32_res["max_diff"]),
+        "fp32_patch_idx_diff": int(fp32_res["patch_idx_diff"]),
+        "bf16_checked": bf16_checked,
+        "bf16_min_cosine": bf16_min_cos,
+        "bf16_max_diff": bf16_max_diff,
+        "bf16_raw_max_diff": bf16_raw_max_diff,
+        "pytorch_ms_per_step": float(pytorch_ms),
+        "triton_ms_per_step": float(triton_ms),
+        "speedup_x": float(speedup_x),
+        "triton_bytes_per_sec": float(triton_bps),
     }

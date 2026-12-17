@@ -14,6 +14,7 @@ import torch
 V6_SCHEMA_VERSION: str = "6.0.0-locked"
 VALID_COMPUTE_DTYPES: tuple[str, ...] = ("float64", "float32", "bfloat16")
 VALID_MASTER_DTYPES: tuple[str, ...] = ("float32", "float64")
+VALID_USE_TRITON: tuple[str, ...] = ("auto", "on", "off")
 BYTE_VOCAB_SIZE: int = 260
 
 
@@ -136,6 +137,7 @@ class SpringV6Config:
     device: str = "cpu"
     compute_dtype: str = "float32"
     master_dtype: str = "float32"
+    use_triton: str = "auto"
 
     def __post_init__(self) -> None:
         _check_int("vocab_size", self.vocab_size, min_val=8)
@@ -224,6 +226,10 @@ class SpringV6Config:
             )
         if self.compute_dtype == "float64" and self.master_dtype != "float64":
             object.__setattr__(self, "master_dtype", "float64")
+        if not isinstance(self.use_triton, str) or self.use_triton not in VALID_USE_TRITON:
+            raise ValueError(
+                f"use_triton must be one of {VALID_USE_TRITON}, got {self.use_triton!r}."
+            )
 
     @property
     def alpha_res(self) -> float:

@@ -23,6 +23,7 @@ from .springs import (
     l2_normalize_with_radius,
     silu_forward_and_deriv,
 )
+from .triton_kernels import should_use_triton, triton_implicit_euler_spring_update
 
 EXPERT_DORMANT: int = 0
 EXPERT_MATURING: int = 1
@@ -128,18 +129,37 @@ class _SpringFFNExpert:
         plasticity_scale: torch.Tensor | None = None,
         update_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        k1 = self.W1.spring_update(
-            grads["W1"], act_x, lr, e_norm_ema, cfg,
-            alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
-        )
+        use_tri = should_use_triton(cfg.use_triton, self.W1.W)
+        if use_tri and cfg.use_triton != "on":
+            use_tri = self.W1.W.dtype == torch.float32 and self.W1.in_dim <= 2048 and self.W2.in_dim <= 2048
+        if use_tri:
+            triton_implicit_euler_spring_update(
+                self.W1.W, self.W1.W0, self.W1.K, self.W1.U,
+                grads["W1"], act_x, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
+            )
+            k1 = self.W1.effective_stiffness_rows()
+        else:
+            k1 = self.W1.spring_update(
+                grads["W1"], act_x, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
+            )
         self.b1.spring_update(
             grads["b1"], lr, e_norm_ema, cfg,
             alpha_k_scale=alpha_k_scale, k_cap=k1, plasticity_scale=plasticity_scale, update_gate=update_gate,
         )
-        k2 = self.W2.spring_update(
-            grads["W2"], act_h1, lr, e_norm_ema, cfg,
-            alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
-        )
+        if use_tri:
+            triton_implicit_euler_spring_update(
+                self.W2.W, self.W2.W0, self.W2.K, self.W2.U,
+                grads["W2"], act_h1, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
+            )
+            k2 = self.W2.effective_stiffness_rows()
+        else:
+            k2 = self.W2.spring_update(
+                grads["W2"], act_h1, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
+            )
         self.b2.spring_update(
             grads["b2"], lr, e_norm_ema, cfg,
             alpha_k_scale=alpha_k_scale, k_cap=k2, plasticity_scale=plasticity_scale, update_gate=update_gate,
@@ -539,28 +559,29 @@ class ContinualSpringMoE:
         b_cand = torch.clamp(self.b_bal + has_plastic_act * cfg.bal_lr * (target_load - actual_load), -cfg.bal_clip, cfg.bal_clip)
         self.b_bal = torch.where(is_act_mask, b_cand, 0.0)
 
-        # 6. Calibrate per-expert cosine envelope strictly when familiar (unbiased total variance, 3-sigma guard)
+        # 6. Calibrate per-expert cosine envelope strictly when familiar (vectorized over E, 0 loops, 3-sigma guard)
         is_familiar = is_familiar_bool.to(torch.float64)
         non_outlier = ~(calibrated & (z_drop > _OUTLIER_Z_CUTOFF))
-        for e_idx in range(n_e):
-            is_winner_e = valid_mask & (best_idx == e_idx) & torch.isfinite(best_cos) & non_outlier
-            wf = is_winner_e.to(torch.float64)
-            wc = wf.sum()
-            # Freeze cosine envelope of already-calibrated LOCKED experts; weight updates by concept support wc/(wc+8)
-            # so 1-3 stray cross-domain concepts cannot drag cos_mean down or inflate cos_var.
-            can_cal_e = (~((self.states[e_idx] == EXPERT_LOCKED) & (self.cos_count[e_idx] >= 16))).to(torch.float64)
-            upd = ((wc > 0.0).to(torch.float64)) * is_familiar * can_cal_e
-            m_batch = (bc_f64 * wf).sum() / wc.clamp(min=1.0)
-            v_within = (((bc_f64 - m_batch) ** 2) * wf).sum() / wc.clamp(min=1.0)
-            first_c = (self.cos_count[e_idx] == 0).to(torch.float64)
-            w_supp = wc / (wc + 8.0)
-            rho_c = first_c * 1.0 + (1.0 - first_c) * (_COS_EMA_RHO * w_supp)
-            delta_m = m_batch - self.cos_mean[e_idx]
-            # Finch (2009) online EMA total variance: captures within + between-batch variance without warm-up inflation.
-            v_cand = (1.0 - rho_c) * (self.cos_var[e_idx] + rho_c * (delta_m ** 2)) + rho_c * v_within
-            self.cos_mean[e_idx] = self.cos_mean[e_idx] + upd * rho_c * delta_m
-            self.cos_var[e_idx] = torch.where(upd > 0.0, v_cand.clamp(min=_COS_VAR_FLOOR), self.cos_var[e_idx])
-            self.cos_count[e_idx] = self.cos_count[e_idx] + (upd > 0.0).to(torch.int64) * is_winner_e.to(torch.int64).sum()
+        e_ids = torch.arange(n_e, device=dev, dtype=best_idx.dtype).view(1, 1, n_e)
+        is_winner = (valid_mask & torch.isfinite(best_cos) & non_outlier).unsqueeze(-1) & (best_idx.unsqueeze(-1) == e_ids)
+        wf = is_winner.to(torch.float64)  # (B, C, E)
+        wc = wf.sum(dim=(0, 1))  # (E,)
+        # Freeze cosine envelope of already-calibrated LOCKED experts; weight updates by concept support wc/(wc+8)
+        # so 1-3 stray cross-domain concepts cannot drag cos_mean down or inflate cos_var.
+        can_cal = (~((self.states == EXPERT_LOCKED) & (self.cos_count >= 16))).to(torch.float64)
+        upd = (wc > 0.0).to(torch.float64) * is_familiar * can_cal
+        bc_3d = bc_f64.unsqueeze(-1)
+        m_batch = (bc_3d * wf).sum(dim=(0, 1)) / wc.clamp(min=1.0)
+        v_within = (((bc_3d - m_batch.view(1, 1, n_e)) ** 2) * wf).sum(dim=(0, 1)) / wc.clamp(min=1.0)
+        first_c = (self.cos_count == 0).to(torch.float64)
+        w_supp = wc / (wc + 8.0)
+        rho_c = first_c * 1.0 + (1.0 - first_c) * (_COS_EMA_RHO * w_supp)
+        delta_m = m_batch - self.cos_mean
+        # Finch (2009) online EMA total variance: captures within + between-batch variance without warm-up inflation.
+        v_cand = (1.0 - rho_c) * (self.cos_var + rho_c * (delta_m ** 2)) + rho_c * v_within
+        self.cos_mean = self.cos_mean + upd * rho_c * delta_m
+        self.cos_var = torch.where(upd > 0.0, v_cand.clamp(min=_COS_VAR_FLOOR), self.cos_var)
+        self.cos_count = self.cos_count + (upd > 0.0).to(torch.int64) * is_winner.to(torch.int64).sum(dim=(0, 1))
 
         # 7. Step-Based Lifecycle Transitions (MATURING -> ACTIVE -> LOCKED, and Zero-Sync Auto-Wake)
         has_concepts_i64 = (n_valid_concepts > 0).to(torch.int64)

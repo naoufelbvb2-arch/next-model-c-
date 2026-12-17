@@ -31,6 +31,7 @@ from .hourglass import (
 )
 from .spring_moe import ContinualSpringMoE
 from .springs import RMSNorm, clip_token_norm, l2_normalize_with_radius
+from .triton_kernels import should_use_triton, triton_sliding_context_ema, validate_triton_mode
 
 _LN2: float = math.log(2.0)
 
@@ -234,6 +235,7 @@ class SpringV6Network:
         self._seed: int = seed
         self._device: torch.device = cfg.torch_device
         self._compute_dtype: torch.dtype = cfg.torch_compute_dtype
+        validate_triton_mode(cfg.use_triton, self._device, compute_dtype=self._compute_dtype)
         self._master_dtype: torch.dtype = cfg.torch_master_dtype
         self._log_vocab: float = math.log(float(cfg.vocab_size))
 
@@ -330,14 +332,17 @@ class SpringV6Network:
         wz = math.sqrt(max(0.0, 1.0 - cfg.sketch_weight))
         phi = torch.cat([ws * sk_hat, wz * z_hat], dim=-1)  # (B, C, d_route)
 
-        c_seq = torch.empty((b_size, c_len, cfg.d_route), device=self._device, dtype=dt, requires_grad=False)
-        c_curr = self.ctx_ema
-        beta_c = cfg.beta_ctx
-        for m in range(c_len):
-            vm = patch_valid[:, m].unsqueeze(-1)
-            c_cand = (1.0 - beta_c) * c_curr + beta_c * phi[:, m, :]
-            c_curr = torch.where(vm, c_cand, c_curr)
-            c_seq[:, m, :] = torch.where(vm, c_curr, 0.0)
+        if should_use_triton(cfg.use_triton, phi):
+            c_seq, c_curr = triton_sliding_context_ema(phi, self.ctx_ema, patch_valid, cfg.beta_ctx)
+        else:
+            c_seq = torch.empty((b_size, c_len, cfg.d_route), device=self._device, dtype=dt, requires_grad=False)
+            c_curr = self.ctx_ema
+            beta_c = cfg.beta_ctx
+            for m in range(c_len):
+                vm = patch_valid[:, m].unsqueeze(-1)
+                c_cand = (1.0 - beta_c) * c_curr + beta_c * phi[:, m, :]
+                c_curr = torch.where(vm, c_cand, c_curr)
+                c_seq[:, m, :] = torch.where(vm, c_curr, 0.0)
 
         if mutate_state:
             self.ctx_ema = c_curr
@@ -903,6 +908,7 @@ class SpringV6Network:
         filepath: str | Path,
         device: str | torch.device | None = None,
         compute_dtype: str | None = None,
+        use_triton: str | None = None,
     ) -> SpringV6Network:
         """Load `SpringV6Network` across devices/dtypes with strict SHA-256 verification and zeroed working memory."""
         source = Path(filepath)
@@ -920,6 +926,13 @@ class SpringV6Network:
                 cfg_dict["device"] = str(torch.device(device))
             if compute_dtype is not None:
                 cfg_dict["compute_dtype"] = str(compute_dtype)
+            if use_triton is not None:
+                cfg_dict["use_triton"] = str(use_triton)
+            elif cfg_dict.get("use_triton") == "on" and (
+                (device is not None and torch.device(device).type == "cpu")
+                or str(cfg_dict.get("compute_dtype", "")) == "float64"
+            ):
+                cfg_dict["use_triton"] = "auto"
             try:
                 cfg = SpringV6Config.from_dict(cfg_dict)
             except TypeError as exc:

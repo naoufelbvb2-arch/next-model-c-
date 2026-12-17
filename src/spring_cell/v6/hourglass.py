@@ -27,6 +27,12 @@ from .springs import (
     l2_normalize_with_radius,
     silu_forward_and_deriv,
 )
+from .triton_kernels import (
+    should_use_triton,
+    triton_gated_ema_bwd,
+    triton_gated_ema_fwd,
+    triton_surprise_patcher_fwd,
+)
 
 PAD_ID: int = 0
 BOS_ID: int = 1
@@ -173,12 +179,16 @@ class FrozenByteNgramSketch:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute strictly causal unigram+bigram sketch `(B, T, sketch_dim)` and updated `prev_byte_id` `(B,)`."""
         b_size, seq_len = byte_ids.shape
-        # Build shifted previous byte IDs strictly causal across chunk boundary, skipping PAD.
-        prev_ids = torch.empty_like(byte_ids)
-        curr_prev = prev_byte_id
-        for t in range(seq_len):
-            prev_ids[:, t] = curr_prev
-            curr_prev = torch.where(pad_mask[:, t], curr_prev, byte_ids[:, t])
+        # Vectorized strictly causal previous non-pad byte IDs across chunk boundary (0 Python loops, 0 syncs).
+        ext_ids = torch.cat([prev_byte_id.unsqueeze(1), byte_ids], dim=1)  # (B, T + 1)
+        valid_ext = torch.cat(
+            [torch.ones((b_size, 1), device=byte_ids.device, dtype=torch.bool), ~pad_mask],
+            dim=1,
+        )
+        pos_ext = torch.arange(seq_len + 1, device=byte_ids.device, dtype=torch.long).unsqueeze(0)
+        last_valid_pos = torch.cummax(torch.where(valid_ext, pos_ext, 0), dim=1).values
+        prev_ids = ext_ids.gather(1, last_valid_pos[:, :-1])
+        curr_prev = ext_ids.gather(1, last_valid_pos[:, -1:]).squeeze(1)
 
         uni_vecs = self._uni.index_select(0, byte_ids.reshape(-1)).reshape(b_size, seq_len, self.sketch_dim)
         bi_idx = ((prev_ids * _BI_MULT + byte_ids) & _BI_MASK).reshape(-1)
@@ -370,14 +380,19 @@ class _CausalByteBackbone:
         g_pre = torch.clamp(torch.matmul(x_conv, wg.T) + bg, -20.0, 20.0)
         a_all = torch.sigmoid(g_pre)
 
-        h_seq = torch.empty((b_size, seq_len, self.cfg.d_byte), device=self.device, dtype=compute_dtype, requires_grad=False)
-        h_prev_seq = torch.empty_like(h_seq)
-        h_curr = self.h_rec
-        for t in range(seq_len):
-            h_prev_seq[:, t, :] = h_curr
-            h_cand = (1.0 - a_all[:, t, :]) * h_curr + a_all[:, t, :] * u_all[:, t, :]
-            h_curr = torch.where(valid_mask[:, t].unsqueeze(-1), h_cand, h_curr)
-            h_seq[:, t, :] = torch.where(valid_mask[:, t].unsqueeze(-1), h_curr, 0.0)
+        if should_use_triton(self.cfg.use_triton, u_all):
+            h_seq, h_prev_seq, h_curr = triton_gated_ema_fwd(u_all, a_all, valid_mask, self.h_rec)
+        else:
+            h_seq = torch.empty(
+                (b_size, seq_len, self.cfg.d_byte), device=self.device, dtype=compute_dtype, requires_grad=False
+            )
+            h_prev_seq = torch.empty_like(h_seq)
+            h_curr = self.h_rec
+            for t in range(seq_len):
+                h_prev_seq[:, t, :] = h_curr
+                h_cand = (1.0 - a_all[:, t, :]) * h_curr + a_all[:, t, :] * u_all[:, t, :]
+                h_curr = torch.where(valid_mask[:, t].unsqueeze(-1), h_cand, h_curr)
+                h_seq[:, t, :] = torch.where(valid_mask[:, t].unsqueeze(-1), h_curr, 0.0)
 
         h_norm, r_norm = self.norm.forward(h_seq)
         h_norm = torch.where(valid_mask.unsqueeze(-1), h_norm, 0.0)
@@ -426,21 +441,24 @@ class _CausalByteBackbone:
         a_all = cache["a_all"]
         h_prev_seq = cache["h_prev_seq"]
 
-        grad_u_pre = torch.zeros_like(u_all)
-        grad_g_pre = torch.zeros_like(a_all)
-        g_h = torch.zeros((b_size, d_b), device=self.device, dtype=dt, requires_grad=False)
-        for t in range(seq_len - 1, -1, -1):
-            vt = valid_mask[:, t].unsqueeze(-1)
-            gh_t = torch.where(vt, g_h + grad_h_seq[:, t, :], g_h)
-            at = a_all[:, t, :]
-            ut = u_all[:, t, :]
-            hp = h_prev_seq[:, t, :]
+        if should_use_triton(cfg.use_triton, grad_h_seq):
+            grad_u_pre, grad_g_pre = triton_gated_ema_bwd(grad_h_seq, u_all, a_all, h_prev_seq, valid_mask)
+        else:
+            grad_u_pre = torch.zeros_like(u_all)
+            grad_g_pre = torch.zeros_like(a_all)
+            g_h = torch.zeros((b_size, d_b), device=self.device, dtype=dt, requires_grad=False)
+            for t in range(seq_len - 1, -1, -1):
+                vt = valid_mask[:, t].unsqueeze(-1)
+                gh_t = torch.where(vt, g_h + grad_h_seq[:, t, :], g_h)
+                at = a_all[:, t, :]
+                ut = u_all[:, t, :]
+                hp = h_prev_seq[:, t, :]
 
-            gu = gh_t * at * (1.0 - ut * ut)
-            ga = gh_t * (ut - hp) * at * (1.0 - at)
-            grad_u_pre[:, t, :] = torch.where(vt, gu, 0.0)
-            grad_g_pre[:, t, :] = torch.where(vt, ga, 0.0)
-            g_h = torch.where(vt, gh_t * (1.0 - at), g_h)
+                gu = gh_t * at * (1.0 - ut * ut)
+                ga = gh_t * (ut - hp) * at * (1.0 - at)
+                grad_u_pre[:, t, :] = torch.where(vt, gu, 0.0)
+                grad_g_pre[:, t, :] = torch.where(vt, ga, 0.0)
+                g_h = torch.where(vt, gh_t * (1.0 - at), g_h)
 
         x_conv = cache["x_conv"]
         v_flat = valid_mask.reshape(-1)
@@ -658,49 +676,81 @@ class FastByteEncoder:
 
         is_delim_seq = self._delim_lookup.index_select(0, byte_ids.reshape(-1)).reshape(b_size, seq_len)
 
-        p_acc = self.patch_acc
-        s_acc = self.patch_sketch_acc
-        p_len = self.patch_len
-        prev_ent = self.prev_entropy
-        prev_del = self.prev_was_delim
-
-        b_mask = torch.zeros((b_size, seq_len), device=self.device, dtype=torch.bool, requires_grad=False)
-        z_mean_seq = torch.zeros((b_size, seq_len, cfg.d_byte), device=self.device, dtype=compute_dtype, requires_grad=False)
-        sk_mean_seq = torch.zeros((b_size, seq_len, cfg.sketch_dim), device=self.device, dtype=compute_dtype, requires_grad=False)
-        l_close_seq = torch.ones((b_size, seq_len), device=self.device, dtype=compute_dtype, requires_grad=False)
-
-        for t in range(seq_len):
-            is_pad_t = pad_mask[:, t]
-            not_pad_t = ~is_pad_t
-            l_curr = torch.where(is_pad_t, p_len, p_len + 1)
-            acc_curr = torch.where(is_pad_t.unsqueeze(-1), p_acc, p_acc + h_norm[:, t, :])
-            sk_curr = torch.where(is_pad_t.unsqueeze(-1), s_acc, s_acc + sketch_seq[:, t, :])
-
-            ent_t = entropies[:, t]
-            surprised = (ent_t > theta) | ((ent_t - prev_ent) > cfg.entropy_delta)
-            is_nl_t = byte_ids[:, t] == self._newline_id
-            delim_min = max(3, cfg.patch_l_min)
-            delim_close = (
-                (is_delim_seq[:, t] & (~prev_del) & (l_curr >= delim_min))
-                | (is_nl_t & (~prev_del) & (l_curr >= cfg.patch_l_min))
+        if should_use_triton(cfg.use_triton, h_norm):
+            (
+                b_mask,
+                closed_count,
+                z_mean_seq,
+                sk_mean_seq,
+                l_close_seq,
+                p_acc,
+                s_acc,
+                p_len,
+                prev_ent,
+                prev_del,
+            ) = triton_surprise_patcher_fwd(
+                entropies,
+                byte_ids,
+                pad_mask,
+                is_delim_seq,
+                h_norm,
+                sketch_seq,
+                theta,
+                self.patch_acc,
+                self.patch_sketch_acc,
+                self.patch_len,
+                self.prev_entropy,
+                self.prev_was_delim,
+                patch_l_min=cfg.patch_l_min,
+                patch_l_max=cfg.patch_l_max,
+                entropy_delta=cfg.entropy_delta,
+                newline_id=self._newline_id,
             )
-            b_t = not_pad_t & (
-                ((l_curr >= cfg.patch_l_min) & surprised)
-                | delim_close
-                | (l_curr >= cfg.patch_l_max)
-            )
+        else:
+            p_acc = self.patch_acc
+            s_acc = self.patch_sketch_acc
+            p_len = self.patch_len
+            prev_ent = self.prev_entropy
+            prev_del = self.prev_was_delim
 
-            denom = l_curr.clamp(min=1).to(compute_dtype).unsqueeze(-1)
-            z_mean_seq[:, t, :] = acc_curr / denom
-            sk_mean_seq[:, t, :] = sk_curr / denom
-            l_close_seq[:, t] = l_curr.clamp(min=1).to(compute_dtype)
-            b_mask[:, t] = b_t
+            b_mask = torch.zeros((b_size, seq_len), device=self.device, dtype=torch.bool, requires_grad=False)
+            z_mean_seq = torch.zeros((b_size, seq_len, cfg.d_byte), device=self.device, dtype=compute_dtype, requires_grad=False)
+            sk_mean_seq = torch.zeros((b_size, seq_len, cfg.sketch_dim), device=self.device, dtype=compute_dtype, requires_grad=False)
+            l_close_seq = torch.ones((b_size, seq_len), device=self.device, dtype=compute_dtype, requires_grad=False)
 
-            p_len = torch.where(b_t, 0, l_curr)
-            p_acc = torch.where(b_t.unsqueeze(-1), 0.0, acc_curr)
-            s_acc = torch.where(b_t.unsqueeze(-1), 0.0, sk_curr)
-            prev_ent = torch.where(is_pad_t, prev_ent, ent_t)
-            prev_del = torch.where(is_pad_t, prev_del, is_delim_seq[:, t])
+            for t in range(seq_len):
+                is_pad_t = pad_mask[:, t]
+                not_pad_t = ~is_pad_t
+                l_curr = torch.where(is_pad_t, p_len, p_len + 1)
+                acc_curr = torch.where(is_pad_t.unsqueeze(-1), p_acc, p_acc + h_norm[:, t, :])
+                sk_curr = torch.where(is_pad_t.unsqueeze(-1), s_acc, s_acc + sketch_seq[:, t, :])
+
+                ent_t = entropies[:, t]
+                surprised = (ent_t > theta) | ((ent_t - prev_ent) > cfg.entropy_delta)
+                is_nl_t = byte_ids[:, t] == self._newline_id
+                delim_min = max(3, cfg.patch_l_min)
+                delim_close = (
+                    (is_delim_seq[:, t] & (~prev_del) & (l_curr >= delim_min))
+                    | (is_nl_t & (~prev_del) & (l_curr >= cfg.patch_l_min))
+                )
+                b_t = not_pad_t & (
+                    ((l_curr >= cfg.patch_l_min) & surprised)
+                    | delim_close
+                    | (l_curr >= cfg.patch_l_max)
+                )
+
+                denom = l_curr.clamp(min=1).to(compute_dtype).unsqueeze(-1)
+                z_mean_seq[:, t, :] = acc_curr / denom
+                sk_mean_seq[:, t, :] = sk_curr / denom
+                l_close_seq[:, t] = l_curr.clamp(min=1).to(compute_dtype)
+                b_mask[:, t] = b_t
+
+                p_len = torch.where(b_t, 0, l_curr)
+                p_acc = torch.where(b_t.unsqueeze(-1), 0.0, acc_curr)
+                s_acc = torch.where(b_t.unsqueeze(-1), 0.0, sk_curr)
+                prev_ent = torch.where(is_pad_t, prev_ent, ent_t)
+                prev_del = torch.where(is_pad_t, prev_del, is_delim_seq[:, t])
+            closed_count = torch.cumsum(b_mask.to(torch.long), dim=1)  # (B, T) in [0, C_cap]
 
         if mutate_state:
             self.patch_acc = p_acc
@@ -712,7 +762,6 @@ class FastByteEncoder:
 
         # Zero-sync deterministic scatter-pack; exact worst-case bound since every boundary requires l_curr >= patch_l_min
         c_cap = max(1, 1 + (seq_len - 1) // cfg.patch_l_min)
-        closed_count = torch.cumsum(b_mask.to(torch.long), dim=1)  # (B, T) in [0, C_cap]
         slot_idx = (closed_count - 1).clamp(0, c_cap - 1)
         b_valid_slot = b_mask & (closed_count <= c_cap)
 

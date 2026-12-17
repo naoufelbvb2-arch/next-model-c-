@@ -22,6 +22,7 @@ from .springs import (
     l2_normalize_backward,
     l2_normalize_with_radius,
 )
+from .triton_kernels import should_use_triton, triton_gated_delta_bwd, triton_gated_delta_fwd
 
 _GATE_LOGIT_CLIP: float = 15.0
 
@@ -149,38 +150,45 @@ class PredictiveGatedDeltaLayer:
         gamma_all = torch.sigmoid(gamma_logit).unsqueeze(-1)  # (B, C, H, 1)
         beta_all = torch.sigmoid(beta_logit).unsqueeze(-1)  # (B, C, H, 1)
 
-        n_subchunks = (seq_len + bc - 1) // bc
-        s_ckpts = torch.empty(
-            (n_subchunks, b_size, n_h, d_h, d_h),
-            device=self.device,
-            dtype=compute_dtype,
-            requires_grad=False,
-        )
-        o_all = torch.empty((b_size, seq_len, n_h, d_h), device=self.device, dtype=compute_dtype, requires_grad=False)
+        if should_use_triton(cfg.use_triton, q_all) and (cfg.use_triton == "on" or d_h <= 64):
+            o_all, s_ckpts, s_curr = triton_gated_delta_fwd(
+                q_all, k_all, u_all, gamma_all, beta_all, valid_mask, self.S, bc
+            )
+        else:
+            n_subchunks = (seq_len + bc - 1) // bc
+            s_ckpts = torch.empty(
+                (n_subchunks, b_size, n_h, d_h, d_h),
+                device=self.device,
+                dtype=compute_dtype,
+                requires_grad=False,
+            )
+            o_all = torch.empty(
+                (b_size, seq_len, n_h, d_h), device=self.device, dtype=compute_dtype, requires_grad=False
+            )
 
-        s_curr = self.S
-        for sc in range(n_subchunks):
-            s_ckpts[sc] = s_curr
-            t_start = sc * bc
-            t_end = min(seq_len, t_start + bc)
-            for t in range(t_start, t_end):
-                vt = valid_mask[:, t]
-                vt_mat = vt.view(b_size, 1, 1, 1)
-                vt_vec = vt.view(b_size, 1, 1)
+            s_curr = self.S
+            for sc in range(n_subchunks):
+                s_ckpts[sc] = s_curr
+                t_start = sc * bc
+                t_end = min(seq_len, t_start + bc)
+                for t in range(t_start, t_end):
+                    vt = valid_mask[:, t]
+                    vt_mat = vt.view(b_size, 1, 1, 1)
+                    vt_vec = vt.view(b_size, 1, 1)
 
-                kt = k_all[:, t]  # (B, H, d_h)
-                qt = q_all[:, t]
-                ut = u_all[:, t]
-                gt = gamma_all[:, t]  # (B, H, 1)
-                bt = beta_all[:, t]
+                    kt = k_all[:, t]  # (B, H, d_h)
+                    qt = q_all[:, t]
+                    ut = u_all[:, t]
+                    gt = gamma_all[:, t]  # (B, H, 1)
+                    bt = beta_all[:, t]
 
-                # u_hat = gamma_t * (S_{t-1} @ k_t)
-                s_k = torch.einsum("bhij,bhj->bhi", s_curr, kt)
-                eps_t = ut - gt * s_k
-                s_cand = gt.unsqueeze(-1) * s_curr + (bt * eps_t).unsqueeze(-1) * kt.unsqueeze(-2)
-                s_curr = torch.where(vt_mat, s_cand, s_curr)
-                o_t = torch.einsum("bhij,bhj->bhi", s_curr, qt)
-                o_all[:, t] = torch.where(vt_vec, o_t, 0.0)
+                    # u_hat = gamma_t * (S_{t-1} @ k_t)
+                    s_k = torch.einsum("bhij,bhj->bhi", s_curr, kt)
+                    eps_t = ut - gt * s_k
+                    s_cand = gt.unsqueeze(-1) * s_curr + (bt * eps_t).unsqueeze(-1) * kt.unsqueeze(-2)
+                    s_curr = torch.where(vt_mat, s_cand, s_curr)
+                    o_t = torch.einsum("bhij,bhj->bhi", s_curr, qt)
+                    o_all[:, t] = torch.where(vt_vec, o_t, 0.0)
 
         o_flat = o_all.reshape(b_size, seq_len, d_m)
         y = torch.matmul(o_flat, self.W_o.weight(compute_dtype).T)
@@ -237,86 +245,91 @@ class PredictiveGatedDeltaLayer:
         beta_all = cache["beta_all"]
         s_ckpts = cache["s_ckpts"]
 
-        grad_q = torch.zeros_like(q_all)
-        grad_k = torch.zeros_like(k_all)
-        grad_u = torch.zeros_like(u_all)
-        grad_gamma = torch.zeros_like(gamma_all)
-        grad_beta = torch.zeros_like(beta_all)
+        if should_use_triton(cfg.use_triton, grad_o) and (cfg.use_triton == "on" or d_h <= 64):
+            grad_q, grad_k, grad_u, grad_gamma, grad_beta = triton_gated_delta_bwd(
+                grad_o, q_all, k_all, u_all, gamma_all, beta_all, s_ckpts, valid_mask, bc
+            )
+        else:
+            grad_q = torch.zeros_like(q_all)
+            grad_k = torch.zeros_like(k_all)
+            grad_u = torch.zeros_like(u_all)
+            grad_gamma = torch.zeros_like(gamma_all)
+            grad_beta = torch.zeros_like(beta_all)
 
-        n_subchunks = int(s_ckpts.shape[0])
-        g_adj = torch.zeros((b_size, n_h, d_h, d_h), device=self.device, dtype=dt, requires_grad=False)
+            n_subchunks = int(s_ckpts.shape[0])
+            g_adj = torch.zeros((b_size, n_h, d_h, d_h), device=self.device, dtype=dt, requires_grad=False)
 
-        for sc in range(n_subchunks - 1, -1, -1):
-            t_start = sc * bc
-            t_end = min(seq_len, t_start + bc)
-            sub_len = t_end - t_start
+            for sc in range(n_subchunks - 1, -1, -1):
+                t_start = sc * bc
+                t_end = min(seq_len, t_start + bc)
+                sub_len = t_end - t_start
 
-            # Local recomputation of S_{t-1}, S_t, eps_t inside this sub-chunk ONLY (<= B_c steps).
-            s_prev_buf = torch.empty((sub_len, b_size, n_h, d_h, d_h), device=self.device, dtype=dt, requires_grad=False)
-            s_post_buf = torch.empty_like(s_prev_buf)
-            eps_buf = torch.empty((sub_len, b_size, n_h, d_h), device=self.device, dtype=dt, requires_grad=False)
-            sk_buf = torch.empty_like(eps_buf)
+                # Local recomputation of S_{t-1}, S_t, eps_t inside this sub-chunk ONLY (<= B_c steps).
+                s_prev_buf = torch.empty((sub_len, b_size, n_h, d_h, d_h), device=self.device, dtype=dt, requires_grad=False)
+                s_post_buf = torch.empty_like(s_prev_buf)
+                eps_buf = torch.empty((sub_len, b_size, n_h, d_h), device=self.device, dtype=dt, requires_grad=False)
+                sk_buf = torch.empty_like(eps_buf)
 
-            s_cur = s_ckpts[sc]
-            for off in range(sub_len):
-                t = t_start + off
-                vt_mat = valid_mask[:, t].view(b_size, 1, 1, 1)
-                kt = k_all[:, t]
-                ut = u_all[:, t]
-                gt = gamma_all[:, t]
-                bt = beta_all[:, t]
+                s_cur = s_ckpts[sc]
+                for off in range(sub_len):
+                    t = t_start + off
+                    vt_mat = valid_mask[:, t].view(b_size, 1, 1, 1)
+                    kt = k_all[:, t]
+                    ut = u_all[:, t]
+                    gt = gamma_all[:, t]
+                    bt = beta_all[:, t]
 
-                s_prev_buf[off] = s_cur
-                s_k = torch.einsum("bhij,bhj->bhi", s_cur, kt)
-                eps_t = ut - gt * s_k
-                s_cand = gt.unsqueeze(-1) * s_cur + (bt * eps_t).unsqueeze(-1) * kt.unsqueeze(-2)
-                s_cur = torch.where(vt_mat, s_cand, s_cur)
+                    s_prev_buf[off] = s_cur
+                    s_k = torch.einsum("bhij,bhj->bhi", s_cur, kt)
+                    eps_t = ut - gt * s_k
+                    s_cand = gt.unsqueeze(-1) * s_cur + (bt * eps_t).unsqueeze(-1) * kt.unsqueeze(-2)
+                    s_cur = torch.where(vt_mat, s_cand, s_cur)
 
-                s_post_buf[off] = s_cur
-                eps_buf[off] = eps_t
-                sk_buf[off] = s_k
+                    s_post_buf[off] = s_cur
+                    eps_buf[off] = eps_t
+                    sk_buf[off] = s_k
 
-            # Exact reverse adjoint scan inside this sub-chunk (Spec Section 3 equations).
-            for off in range(sub_len - 1, -1, -1):
-                t = t_start + off
-                vt = valid_mask[:, t]
-                vt_mat = vt.view(b_size, 1, 1, 1)
-                vt_vec = vt.view(b_size, 1, 1)
+                # Exact reverse adjoint scan inside this sub-chunk (Spec Section 3 equations).
+                for off in range(sub_len - 1, -1, -1):
+                    t = t_start + off
+                    vt = valid_mask[:, t]
+                    vt_mat = vt.view(b_size, 1, 1, 1)
+                    vt_vec = vt.view(b_size, 1, 1)
 
-                do_t = grad_o[:, t]
-                qt = q_all[:, t]
-                kt = k_all[:, t]
-                gt = gamma_all[:, t]
-                bt = beta_all[:, t]
-                s_prev = s_prev_buf[off]
-                s_post = s_post_buf[off]
-                eps_t = eps_buf[off]
-                s_k = sk_buf[off]
+                    do_t = grad_o[:, t]
+                    qt = q_all[:, t]
+                    kt = k_all[:, t]
+                    gt = gamma_all[:, t]
+                    bt = beta_all[:, t]
+                    s_prev = s_prev_buf[off]
+                    s_post = s_post_buf[off]
+                    eps_t = eps_buf[off]
+                    s_k = sk_buf[off]
 
-                # G_t <- G_t + delta_o_t q_t^T
-                g_curr = torch.where(vt_mat, g_adj + do_t.unsqueeze(-1) * qt.unsqueeze(-2), g_adj)
-                # delta_q_t = S_t^T delta_o_t
-                dq_t = torch.einsum("bhij,bhi->bhj", s_post, do_t)
-                # Gk = G_t k_t ; g_eps = beta_t (G_t k_t)
-                gk = torch.einsum("bhij,bhj->bhi", g_curr, kt)
-                g_eps = bt * gk
+                    # G_t <- G_t + delta_o_t q_t^T
+                    g_curr = torch.where(vt_mat, g_adj + do_t.unsqueeze(-1) * qt.unsqueeze(-2), g_adj)
+                    # delta_q_t = S_t^T delta_o_t
+                    dq_t = torch.einsum("bhij,bhi->bhj", s_post, do_t)
+                    # Gk = G_t k_t ; g_eps = beta_t (G_t k_t)
+                    gk = torch.einsum("bhij,bhj->bhi", g_curr, kt)
+                    g_eps = bt * gk
 
-                du_t = g_eps
-                dbeta_t = (gk * eps_t).sum(dim=-1, keepdim=True)
-                dgamma_t = (g_curr * s_prev).sum(dim=(-2, -1)).unsqueeze(-1) - (g_eps * s_k).sum(dim=-1, keepdim=True)
-                dk_t = bt * torch.einsum("bhij,bhi->bhj", g_curr, eps_t) - gt * torch.einsum(
-                    "bhij,bhi->bhj", s_prev, g_eps
-                )
+                    du_t = g_eps
+                    dbeta_t = (gk * eps_t).sum(dim=-1, keepdim=True)
+                    dgamma_t = (g_curr * s_prev).sum(dim=(-2, -1)).unsqueeze(-1) - (g_eps * s_k).sum(dim=-1, keepdim=True)
+                    dk_t = bt * torch.einsum("bhij,bhi->bhj", g_curr, eps_t) - gt * torch.einsum(
+                        "bhij,bhi->bhj", s_prev, g_eps
+                    )
 
-                grad_q[:, t] = torch.where(vt_vec, dq_t, 0.0)
-                grad_k[:, t] = torch.where(vt_vec, dk_t, 0.0)
-                grad_u[:, t] = torch.where(vt_vec, du_t, 0.0)
-                grad_gamma[:, t] = torch.where(vt_vec, dgamma_t, 0.0)
-                grad_beta[:, t] = torch.where(vt_vec, dbeta_t, 0.0)
+                    grad_q[:, t] = torch.where(vt_vec, dq_t, 0.0)
+                    grad_k[:, t] = torch.where(vt_vec, dk_t, 0.0)
+                    grad_u[:, t] = torch.where(vt_vec, du_t, 0.0)
+                    grad_gamma[:, t] = torch.where(vt_vec, dgamma_t, 0.0)
+                    grad_beta[:, t] = torch.where(vt_vec, dbeta_t, 0.0)
 
-                # G_{t-1} = gamma_t (G_t - g_eps k_t^T)
-                g_prev = gt.unsqueeze(-1) * (g_curr - g_eps.unsqueeze(-1) * kt.unsqueeze(-2))
-                g_adj = torch.where(vt_mat, g_prev, g_adj)
+                    # G_{t-1} = gamma_t (G_t - g_eps k_t^T)
+                    g_prev = gt.unsqueeze(-1) * (g_curr - g_eps.unsqueeze(-1) * kt.unsqueeze(-2))
+                    g_adj = torch.where(vt_mat, g_prev, g_adj)
 
         # Backprop through exact L2 norm (q, k) and sigmoid gates (gamma, beta)
         grad_q_raw = l2_normalize_backward(q_all, cache["r_q"], grad_q).reshape(-1, d_m)
