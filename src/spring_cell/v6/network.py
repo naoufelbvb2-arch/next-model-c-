@@ -148,7 +148,10 @@ class _TrunkBlock:
         grads: dict[str, object],
         cache: dict[str, object],
         lr: float | torch.Tensor,
+        e_norm: torch.Tensor,
         e_norm_ema: torch.Tensor,
+        e_fast_prev: torch.Tensor,
+        e_fast_ema: torch.Tensor,
         backbone_plasticity: torch.Tensor | None,
         update_gate: torch.Tensor | None = None,
     ) -> None:
@@ -166,7 +169,10 @@ class _TrunkBlock:
         self.norm_gd.spring_update(g1, lr, e_norm_ema, cfg, alpha_k_scale=cfg.shared_alpha_k_mult, plasticity_scale=backbone_plasticity, update_gate=update_gate)
         self.gd.spring_update(gd_grads, gd_cache, lr, e_norm_ema, alpha_k_scale=cfg.shared_alpha_k_mult, plasticity_scale=backbone_plasticity)
         self.norm_moe.spring_update(g2, lr, e_norm_ema, cfg, alpha_k_scale=cfg.shared_alpha_k_mult, plasticity_scale=backbone_plasticity, update_gate=update_gate)
-        self.moe.spring_update(moe_grads, moe_cache, lr, e_norm_ema, backbone_plasticity=backbone_plasticity)
+        self.moe.spring_update(
+            moe_grads, moe_cache, lr, e_norm, e_norm_ema, e_fast_prev, e_fast_ema,
+            backbone_plasticity=backbone_plasticity,
+        )
 
     @torch.no_grad()
     def backbone_effective_stiffness(self) -> torch.Tensor:
@@ -256,6 +262,9 @@ class SpringV6Network:
 
         # Persistent float64 lifecycle & telemetry counters (zero-sync on device)
         self.e_norm_ema: torch.Tensor = torch.tensor(
+            cfg.error_ema_init, device=self._device, dtype=torch.float64, requires_grad=False
+        )
+        self.e_fast_ema: torch.Tensor = torch.tensor(
             cfg.error_ema_init, device=self._device, dtype=torch.float64, requires_grad=False
         )
         self._total_bytes: torch.Tensor = torch.zeros((), device=self._device, dtype=torch.int64, requires_grad=False)
@@ -555,7 +564,9 @@ class SpringV6Network:
         e_norm = ce_loss / self._log_vocab
 
         has_any = (act_f64.sum() > 0.0).to(torch.float64)
+        e_fast_prev = self.e_fast_ema
         self.e_norm_ema = self.e_norm_ema + has_any * cfg.rho_e * (e_norm - self.e_norm_ema)
+        self.e_fast_ema = self.e_fast_ema + has_any * cfg.rho_e_fast * (e_norm - self.e_fast_ema)
         self.encoder.update_entropy_ema(enc_out["entropies"], ~pm)
 
         # Telemetry counters on device (0-sync)
@@ -616,7 +627,8 @@ class SpringV6Network:
         assert isinstance(block_caches, list)
         for l_idx in range(cfg.depth - 1, -1, -1):
             self.blocks[l_idx].spring_update(
-                block_grads[l_idx], block_caches[l_idx], cfg.eta, self.e_norm_ema,
+                block_grads[l_idx], block_caches[l_idx], cfg.eta,
+                e_norm, self.e_norm_ema, e_fast_prev, self.e_fast_ema,
                 backbone_plasticity=bb_plast, update_gate=has_patches,
             )
 
@@ -739,20 +751,28 @@ class SpringV6Network:
             raise ValueError("prompt must contain at least 1 token.")
         if isinstance(max_new_bytes, bool) or not isinstance(max_new_bytes, int) or max_new_bytes < 0:
             raise ValueError(f"max_new_bytes must be an int >= 0, got {max_new_bytes!r}.")
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+            raise TypeError(f"temperature must be a real number, got {type(temperature).__name__}.")
+        temp_f = float(temperature)
+        if not math.isfinite(temp_f) or temp_f < 0.0:
+            raise ValueError(f"temperature must be finite and >= 0.0, got {temperature!r}.")
+
+        if max_new_bytes == 0:
+            return []
 
         self.reset_state(batch_size=1)
         inp = torch.tensor([prompt_ids], device=self._device, dtype=torch.long)
         fwd = self.forward(inp, mutate_state=True)
-        probs = fwd["probs"]
-        assert isinstance(probs, torch.Tensor)
-        last_probs = probs[0, -1]
+        lp_f64 = fwd["log_probs_f64"]
+        assert isinstance(lp_f64, torch.Tensor)
+        last_lp = lp_f64[0, -1]
 
         generated: list[int] = []
-        for _ in range(max_new_bytes):
-            if temperature <= 0.0:
-                next_id = int(torch.argmax(last_probs).detach().cpu().item())
+        for step_idx in range(max_new_bytes):
+            if temp_f <= 0.0:
+                next_id = int(torch.argmax(last_lp).detach().cpu().item())
             else:
-                scaled = torch.log(torch.clamp(last_probs.to(torch.float64), min=1e-300)) / float(temperature)
+                scaled = last_lp / temp_f
                 scaled = scaled - scaled.max()
                 p_t = torch.exp(scaled)
                 p_t = p_t / p_t.sum()
@@ -761,11 +781,12 @@ class SpringV6Network:
             generated.append(next_id)
             if eos_id is not None and next_id == int(eos_id):
                 break
-            nxt = torch.tensor([[next_id]], device=self._device, dtype=torch.long)
-            fwd = self.forward(nxt, mutate_state=True)
-            probs = fwd["probs"]
-            assert isinstance(probs, torch.Tensor)
-            last_probs = probs[0, -1]
+            if step_idx + 1 < max_new_bytes:
+                nxt = torch.tensor([[next_id]], device=self._device, dtype=torch.long)
+                fwd = self.forward(nxt, mutate_state=True)
+                lp_f64 = fwd["log_probs_f64"]
+                assert isinstance(lp_f64, torch.Tensor)
+                last_lp = lp_f64[0, -1]
         return generated
 
     # -- Cold-Path Budget Audit & Capacity Report ----------------------------
@@ -819,6 +840,7 @@ class SpringV6Network:
             "master_dtype": self._config.master_dtype,
             "memory_mb": self.memory_mb(),
             "e_norm_ema": float(self.e_norm_ema.detach().cpu().item()),
+            "e_fast_ema": float(self.e_fast_ema.detach().cpu().item()),
             "compression_ratio": float(tot_b) / float(max(1, tot_p)) if tot_p > 0 else 0.0,
             "mean_k_backbone": bb_k,
             "layers": per_layer,
@@ -852,6 +874,7 @@ class SpringV6Network:
         tensors.update(self.trunk_out_norm.state_dict_arrays("ton_"))
         tensors.update(self.decoder.state_dict_arrays("dec_"))
         tensors["net_e_norm_ema"] = self.e_norm_ema
+        tensors["net_e_fast_ema"] = self.e_fast_ema
         tensors["net_total_bytes"] = self._total_bytes
         tensors["net_total_patches"] = self._total_patches
 
@@ -897,7 +920,10 @@ class SpringV6Network:
                 cfg_dict["device"] = str(torch.device(device))
             if compute_dtype is not None:
                 cfg_dict["compute_dtype"] = str(compute_dtype)
-            cfg = SpringV6Config.from_dict(cfg_dict)
+            try:
+                cfg = SpringV6Config.from_dict(cfg_dict)
+            except TypeError as exc:
+                raise ValueError(f"Incompatible Level 6A checkpoint config fields: {exc}") from exc
 
             seed = int(metadata.get("seed", 0))
             net = cls(config=cfg, seed=seed)
@@ -923,6 +949,9 @@ class SpringV6Network:
             net.trunk_out_norm.load_state_arrays(loaded_tensors, "ton_")
             net.decoder.load_state_arrays(loaded_tensors, "dec_")
             net.e_norm_ema = loaded_tensors["net_e_norm_ema"].to(device=net.device, dtype=torch.float64)
+            if "net_e_fast_ema" not in loaded_tensors:
+                raise ValueError("Incompatible Level 6A checkpoint missing 'net_e_fast_ema'.")
+            net.e_fast_ema = loaded_tensors["net_e_fast_ema"].to(device=net.device, dtype=torch.float64)
             net._total_bytes = loaded_tensors["net_total_bytes"].to(device=net.device, dtype=torch.int64)
             net._total_patches = loaded_tensors["net_total_patches"].to(device=net.device, dtype=torch.int64)
 

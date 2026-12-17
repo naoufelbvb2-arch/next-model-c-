@@ -112,7 +112,8 @@ class SpringV6Config:
     u_scale: float = 0.10
     eps_z: float = 1e-6
     rho_e: float = 0.05
-    error_ema_init: float = 0.50
+    rho_e_fast: float = 0.35
+    error_ema_init: float = 1.0
     sigma_e: float = 0.35
     sigma_a: float = 0.15
     protect_backbone: bool = True
@@ -123,11 +124,11 @@ class SpringV6Config:
     bal_lr: float = 0.01
     bal_clip: float = 0.25
     k_locked_threshold: float = 0.45
-    z_novel: float = 2.0
-    theta_err: float = 0.20
-    t_ramp_concepts: int = 16
-    t_grace_concepts: int = 128
-    t_cooldown_concepts: int = 64
+    z_novel: float = 0.35
+    delta_err: float = 0.02
+    t_ramp_steps: int = 8
+    t_grace_steps: int = 32
+    t_cooldown_steps: int = 24
     wake_batch_size: int = 2
     auto_wake: bool = True
 
@@ -183,6 +184,7 @@ class SpringV6Config:
         _check_float("u_scale", self.u_scale, min_excl=self.u_floor)
         _check_float("eps_z", self.eps_z, min_excl=0.0, max_incl=1e-2)
         _check_float("rho_e", self.rho_e, min_excl=0.0, max_incl=1.0)
+        _check_float("rho_e_fast", self.rho_e_fast, min_excl=self.rho_e, max_incl=1.0)
         _check_float("error_ema_init", self.error_ema_init, min_excl=0.0)
         _check_float("sigma_e", self.sigma_e, min_excl=0.01, max_incl=2.0)
         _check_float("sigma_a", self.sigma_a, min_excl=0.01, max_incl=2.0)
@@ -195,10 +197,10 @@ class SpringV6Config:
         _check_float("bal_clip", self.bal_clip, min_incl=0.0, max_incl=2.0)
         _check_float("k_locked_threshold", self.k_locked_threshold, min_excl=0.0, max_incl=1.0)
         _check_float("z_novel", self.z_novel, min_incl=0.0)
-        _check_float("theta_err", self.theta_err, min_incl=0.0)
-        _check_int("t_ramp_concepts", self.t_ramp_concepts, min_val=1)
-        _check_int("t_grace_concepts", self.t_grace_concepts, min_val=self.t_ramp_concepts)
-        _check_int("t_cooldown_concepts", self.t_cooldown_concepts, min_val=0)
+        _check_float("delta_err", self.delta_err, min_incl=0.0)
+        _check_int("t_ramp_steps", self.t_ramp_steps, min_val=1)
+        _check_int("t_grace_steps", self.t_grace_steps, min_val=self.t_ramp_steps)
+        _check_int("t_cooldown_steps", self.t_cooldown_steps, min_val=0)
         _check_int("wake_batch_size", self.wake_batch_size, min_val=1)
         if not isinstance(self.auto_wake, bool):
             raise TypeError(f"auto_wake must be a bool, got {type(self.auto_wake).__name__}.")

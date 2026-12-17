@@ -24,6 +24,17 @@ def _check_int(name: str, val: Any, min_val: int | None = None) -> int:
     return val
 
 
+def _check_float(name: str, val: Any, min_incl: float | None = None) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"{name} must be a real number, got {type(val).__name__}.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {val!r}.")
+    if min_incl is not None and fval < min_incl:
+        raise ValueError(f"{name} must be >= {min_incl}, got {fval}.")
+    return fval
+
+
 def _check_str(name: str, val: Any, choices: tuple[str, ...] | None = None) -> str:
     if not isinstance(val, str) or not val.strip():
         raise ValueError(f"{name} must be a non-empty string, got {val!r}.")
@@ -227,6 +238,7 @@ class ExperimentConfig:
     profile_steps: int = 5
     vram_probe_seq_lens: tuple[int, ...] = (128, 512, 2048)
     generation_bytes: int = 128
+    generation_temperature: float = 0.8
     output_dir: str = "runs/level6b"
 
     def __post_init__(self) -> None:
@@ -246,6 +258,7 @@ class ExperimentConfig:
         _check_int("profile_warmup_steps", self.profile_warmup_steps, min_val=0)
         _check_int("profile_steps", self.profile_steps, min_val=0)
         _check_int("generation_bytes", self.generation_bytes, min_val=0)
+        _check_float("generation_temperature", self.generation_temperature, min_incl=0.0)
         if not isinstance(self.model_overrides, dict):
             raise TypeError("model_overrides must be a dict.")
         if len(self.phases) != 3:
@@ -292,6 +305,7 @@ class ExperimentConfig:
             profile_steps=data.get("profile_steps", 5),
             vram_probe_seq_lens=seq_lens,
             generation_bytes=data.get("generation_bytes", 128),
+            generation_temperature=data.get("generation_temperature", 0.8),
             output_dir=data.get("output_dir", "runs/level6b"),
         )
 

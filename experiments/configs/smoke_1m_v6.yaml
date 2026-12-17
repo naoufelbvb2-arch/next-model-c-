@@ -15,12 +15,17 @@ profile_warmup_steps: 3
 profile_steps: 5
 vram_probe_seq_lens: [128, 512, 2048]
 generation_bytes: 128
+generation_temperature: 0.8
 output_dir: runs/smoke_1m_v6
 
 model_overrides:
   auto_wake: true
   protect_backbone: true
   k_pc: 1
+  error_ema_init: 1.0
+  alpha_k: 0.014
+  shared_alpha_k_mult: 0.6
+  k_locked_threshold: 0.30
 
 phases:
   - name: prose

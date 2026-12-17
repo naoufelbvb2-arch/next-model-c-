@@ -147,6 +147,15 @@ def run_experiment(
 
     # 1. Mandatory pre-training CUDA Smoke & Parity Gate when running on GPU
     cuda_smoke = run_cuda_smoke_check(device=resolved_dev, compute_dtype=resolved_dt)
+    smoke_status = (
+        "passed"
+        if cuda_smoke.get("ran") and cuda_smoke.get("passed")
+        else ("failed" if cuda_smoke.get("ran") else str(cuda_smoke.get("reason", "skipped")))
+    )
+    print(
+        f"[{eff_cfg.name}] device={resolved_dev} dtype={resolved_dt} cuda_smoke={smoke_status}",
+        flush=True,
+    )
 
     # 2. Load or initialize resume state & model (handles pre-checkpoint crash cleanly!)
     resuming = resume and state_path.exists()
@@ -247,6 +256,10 @@ def run_experiment(
                         f"Hot-Plug +{eff_cfg.hot_plug_before_phase3} violated bitwise 0.0 invariance: max_diff={hp_diff:.3e}"
                     )
                 state["hot_plug_max_diff"] = hp_diff
+                print(
+                    f"[Hot-Plug] +{eff_cfg.hot_plug_before_phase3} experts before Phase 3 | max_diff={hp_diff:.3e}",
+                    flush=True,
+                )
                 ckpt_hp = model.save_checkpoint(out_dir / "phase2_hotplugged.npz")
                 state["last_checkpoint"] = ckpt_hp.name
             state["hot_plug_done"] = True
@@ -260,6 +273,11 @@ def run_experiment(
         elapsed_total = float(state.get("in_phase_elapsed", 0.0)) if same_phase_resume else 0.0
         state["in_phase_index"] = p_idx
         model.reset_state(batch_size=int(batches[0].shape[0]))
+        print(
+            f"[Phase {phase_num}/3: {phase.name}] starting {len(batches)} steps "
+            f"(resume_step={start_step}, wraps={ds.train_wraps})",
+            flush=True,
+        )
 
         # Inline torch.profiler on Phase 1 start (zero wasted steps, zero per-step D2H sync)
         if phase_num == 1 and start_step == 0 and eff_cfg.profile_steps > 0:
@@ -283,6 +301,13 @@ def run_experiment(
             ab, cp = model.train_chunk(batches[step_idx])
             bytes_acc = bytes_acc + ab
             patches_acc = patches_acc + cp
+
+            if (step_idx + 1) % 50 == 0 or (step_idx + 1) == len(batches):
+                dt_now = elapsed_total + (time.perf_counter() - t_loop0)
+                print(
+                    f"[Phase {phase_num}/3: {phase.name}] step {step_idx + 1}/{len(batches)} ({dt_now:.1f}s)",
+                    flush=True,
+                )
 
             if eff_cfg.checkpoint_every_steps > 0 and ((step_idx + 1) % eff_cfg.checkpoint_every_steps == 0):
                 if model.device.type == "cuda" and torch.cuda.is_available():
@@ -318,7 +343,13 @@ def run_experiment(
 
         state["val_bpb_matrix"].append(val_bpbs)
         state["val_compression_matrix"].append(val_crs)
-        state["capacity_by_phase"].append(model.capacity_report())
+        cap_p = model.capacity_report()
+        state["capacity_by_phase"].append(cap_p)
+        print(
+            f"[Phase {phase_num}/3: {phase.name}] done | val_bpb={[round(v, 3) for v in val_bpbs]} "
+            f"| {bytes_seen / max(1e-9, elapsed_total):.0f} B/s | k_bb={cap_p.get('mean_k_backbone', 0.0):.3f}",
+            flush=True,
+        )
         state["phase_stats"].append(
             {
                 "phase": phase_num,
@@ -350,10 +381,17 @@ def run_experiment(
     continual = compute_continual_metrics(state["bpb_init"], state["val_bpb_matrix"])
     peak_vram = measure_peak_vram_by_seq_len(model, eff_cfg.vram_probe_seq_lens, batch_size=1)
     generated_samples: dict[str, str] = {}
+    generated_samples_greedy: dict[str, str] = {}
     if eff_cfg.generation_bytes > 0:
         for phase in eff_cfg.phases:
-            generated_samples[phase.name] = model.generate_text(
-                phase.prompt, max_new_bytes=eff_cfg.generation_bytes, temperature=0.0
+            sample = model.generate_text(
+                phase.prompt, max_new_bytes=eff_cfg.generation_bytes, temperature=eff_cfg.generation_temperature
+            )
+            generated_samples[phase.name] = sample
+            generated_samples_greedy[phase.name] = (
+                sample
+                if eff_cfg.generation_temperature <= 0.0
+                else model.generate_text(phase.prompt, max_new_bytes=eff_cfg.generation_bytes, temperature=0.0)
             )
 
     total_bytes = sum(float(ps["train_bytes_processed"]) for ps in state["phase_stats"])
@@ -385,7 +423,9 @@ def run_experiment(
         "phase_stats": state["phase_stats"],
         "capacity_by_phase": state["capacity_by_phase"],
         "profiler": state["profiler"],
+        "generation_temperature": eff_cfg.generation_temperature,
         "generated_samples": generated_samples,
+        "generated_samples_greedy": generated_samples_greedy,
     }
     atomic_write_json(metrics_path, metrics)
     return metrics
@@ -411,7 +451,8 @@ def main(argv: list[str] | None = None) -> int:
         f"[{metrics.get('experiment_name', 'run')}] "
         f"avg_final_val_bpb={metrics['avg_final_val_bpb']:.4f} "
         f"bwt={metrics['bwt']:+.4f} fwt={metrics['fwt']:+.4f} "
-        f"hot_plug_diff={metrics['hot_plug_max_diff']}"
+        f"hot_plug_diff={metrics['hot_plug_max_diff']}",
+        flush=True,
     )
     return 0
 

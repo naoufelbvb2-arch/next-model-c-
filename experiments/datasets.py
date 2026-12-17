@@ -56,11 +56,13 @@ def pack_tokens_to_batches(
     flat = torch.tensor(tokens[: b_eff * lane_len], dtype=torch.long)
     lanes = flat.view(b_eff, lane_len)
 
+    # Stride (chunk_bytes - 1) overlaps each chunk's last byte as the next chunk's first byte (0 dropped boundary bytes).
+    stride = max(1, chunk_bytes - 1)
     batches: list[torch.Tensor] = []
     pos = 0
     while pos + chunk_bytes <= lane_len:
         batches.append(lanes[:, pos : pos + chunk_bytes].clone())
-        pos += chunk_bytes
+        pos += stride
 
     if not batches or (not drop_last and pos < lane_len - 1):
         rem = lanes[:, pos:]

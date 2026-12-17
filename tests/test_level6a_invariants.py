@@ -401,8 +401,8 @@ def test_L6A_04_silent_expert_wake_hotplug_and_locked_key_freeze() -> None:
     res = net.train_chunk(math_batch)
     closed_c = int(res.closed_patches.item())
     assert closed_c >= 4
-    # tau advances by active concepts processed, NOT by 1 batch!
-    assert int(net.blocks[0].moe.tau[2].item()) == closed_c
+    # tau advances by 1 training step (step-based lifecycle, immune to large-batch 1-step graduation)
+    assert int(net.blocks[0].moe.tau[2].item()) == 1
 
     # Locked experts' keys stay bitwise identical and b_bal stays exact 0.0
     for l_idx, blk in enumerate(net.blocks):

@@ -2,7 +2,7 @@
 
 **Rule of truth:** Code in `src/spring_cell/` and `tests/` is authoritative. Historical spec files in `docs/specs/` and `docs/archive/` are preserved verbatim; any verified divergence from locked code is recorded in Section 3 below.
 
-## 1. Canonical Level Map (`313` Tests Total)
+## 1. Canonical Level Map (`324` Tests Total)
 
 | Level | Locked Version *(also schema, 5A–6B)* | Status | Source Files (`src/spring_cell/` for 1–6A; `experiments/` for 6B) | Tests (`tests/`) | Canonical Spec |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -14,8 +14,8 @@
 | **5A** | `5.0.0-locked` | Frozen | `language_vocab.py`, `language_config.py`, `language_layer.py`, `language_network.py` | `test_level5a_contracts.py` (23), `test_level5a_invariants.py` (6), `test_level5a_continual.py` (1) — **30** | [`docs/specs/level5a_language_spring_spec.md`](specs/level5a_language_spring_spec.md) |
 | **5B** | `5.2.1-locked` | Frozen | `deep_selective_config.py`, `deep_selective_layer.py`, `deep_selective_network.py` | `test_level5b_contracts.py` (32), `test_level5b_invariants.py` (6), `test_level5b_continual.py` (1) — **39** | [`docs/specs/level5b_deep_selective_spec.md`](specs/level5b_deep_selective_spec.md) |
 | **5C** | `5.3.2-locked` | Frozen baseline | `torch_realtext_tokenizer.py`, `torch_realtext_config.py`, `torch_realtext_layer.py`, `torch_realtext_network.py` | `test_level5c_contracts.py` (23), `test_level5c_invariants.py` (6), `test_level5c_continual.py` (1) — **30** | [`docs/specs/level5c_torch_realtext_spec.md`](specs/level5c_torch_realtext_spec.md) |
-| **6A** | `6.0.0-locked` | Frozen core | `v6/__init__.py`, `v6/config.py`, `v6/springs.py`, `v6/hourglass.py`, `v6/gated_delta.py`, `v6/spring_moe.py`, `v6/network.py` | `test_level6a_contracts.py` (25), `test_level6a_invariants.py` (6), `test_level6a_continual.py` (1) — **32** | [`docs/specs/level6a_v6_core_spec.md`](specs/level6a_v6_core_spec.md) |
-| **6B** | `6.1.0-locked` | Active harness | `experiments/{__init__,config,datasets,adapters,telemetry,runner}.py`, `experiments/configs/{smoke_1m_v6,scale_10m_v6}.yaml`, `notebooks/colab_level6b.ipynb` | `test_level6b_workflow.py` (5) — **5** | [`docs/specs/level6b_experiment_workflow_spec.md`](specs/level6b_experiment_workflow_spec.md) |
+| **6A** | `6.0.0-locked` | Active core | `v6/__init__.py`, `v6/config.py`, `v6/springs.py`, `v6/hourglass.py`, `v6/gated_delta.py`, `v6/spring_moe.py`, `v6/network.py` | `test_level6a_contracts.py` (35), `test_level6a_invariants.py` (6), `test_level6a_continual.py` (1) — **42** | [`docs/specs/level6a_v6_core_spec.md`](specs/level6a_v6_core_spec.md) |
+| **6B** | `6.1.0-locked` | Active harness | `experiments/{__init__,config,datasets,adapters,telemetry,runner}.py`, `experiments/configs/{smoke_1m_v6,scale_10m_v6}.yaml`, `notebooks/colab_level6b.ipynb` | `test_level6b_workflow.py` (6) — **6** | [`docs/specs/level6b_experiment_workflow_spec.md`](specs/level6b_experiment_workflow_spec.md) |
 
 ## 2. Archived Drafts & Duplicates (`docs/archive/`)
 
@@ -45,3 +45,4 @@
 | `src/spring_cell/deep_selective_config.py:51` | Docstring cites `level5b_deep_selective_spec.md`. | Canonical file now lives at `docs/specs/level5b_deep_selective_spec.md`. |
 | `src/spring_cell/torch_realtext_config.py:33` | Defines 63 total fields (59 inherited via 6-level MRO + 4 new: `embed_dim`, `proj_seed`, `device`, `dtype`). | 8 inherited fields (`theta_z`, `sigma_init`, `activation`, `selectivity_mode`, `lambda_bank`, `lambda_ctx`, `w_init_gain`, `ce_eps`) are unused at runtime in Level 5C (`activation` hardcodes `tanh`). |
 | `docs/specs/level6a_v6_core_spec.md:42` | Mentions an `L_min = 1` boundary exception on whitespace/newlines. | Locked code (`src/spring_cell/v6/hourglass.py:682-686`) enforces `l_curr >= cfg.patch_l_min` on newlines and `max(3, cfg.patch_l_min)` on whitespace delimiters to guarantee overflow-free `c_cap = max(1, 1 + (T - 1) // L_min)` without host sync. |
+| `docs/specs/level6a_v6_core_spec.md` (Section 5.4) & `level6b_experiment_workflow_spec.md` | Static `theta_err = 0.20`, concept-counted `tau` (`t_ramp/grace/cooldown_concepts`), `std_floor = 0.05`, and greedy-only generation. | Post-L4 dynamics fix (`src/spring_cell/v6/{config,spring_moe,network}.py`, `experiments/{config,datasets,runner}.py`, `experiments/configs/*.yaml`): dual fast/slow error EMAs (`e_fast_ema` vs `e_norm_ema + delta_err` & step-0 `e_norm > e_fast_prev + delta_err`, `error_ema_init = 1.0`), unbiased total-variance cosine calibration (`3σ` outlier guard, `std_floor = 0.015`), excess-tail `relu(z_drop - 1.0)` novelty (`z_novel = 0.35`, sustained error-regime gate, 3-step `novel_streak` persistence), step-based lifecycle (`t_ramp/grace/cooldown_steps`), non-petrifying YAML stiffness kinetics, stride `chunk_bytes - 1` overlap, `generation_temperature = 0.8` (+ greedy comparison), and flushed progress logs. |

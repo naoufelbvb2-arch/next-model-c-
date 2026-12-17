@@ -1,6 +1,6 @@
 """Mandatory offline local verification suite for Level 6B (`v6.1.0-locked`).
 
-Tests `test_L6B_01` through `test_L6B_05` run strictly offline on CPU in < 30s with 0 warnings.
+Tests `test_L6B_01` through `test_L6B_06` run strictly offline on CPU in < 30s with 0 warnings.
 """
 
 from __future__ import annotations
@@ -66,6 +66,9 @@ def test_L6B_01_yaml_configs_valid_and_10m_budget(monkeypatch: pytest.MonkeyPatc
         ExperimentConfig.from_dict({**cfg_1m.to_dict(), "phases": cfg_1m.to_dict()["phases"][:2]})
     with pytest.raises(TypeError):
         ExperimentConfig.from_dict({**cfg_1m.to_dict(), "batch_size": True})
+    for bad_temp, exc_t in ((-0.1, ValueError), (float("nan"), ValueError), (True, TypeError)):
+        with pytest.raises(exc_t):
+            ExperimentConfig.from_dict({**cfg_1m.to_dict(), "generation_temperature": bad_temp})
 
 
 def test_L6B_02_dataset_strict_train_val_isolation() -> None:
@@ -239,3 +242,47 @@ def test_L6B_05_colab_notebook_valid_json() -> None:
         in readme_text
     )
     assert "/content/drive/MyDrive/SpringCell_Colab" in readme_text
+
+
+def test_L6B_06_stiffness_kinetics_stride_overlap_and_flushed_progress(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify non-petrifying 512/1920-step stiffness kinetics, stride-(T-1) byte continuity, progress logs, & temp=0.8."""
+    import math
+    from experiments.datasets import pack_tokens_to_batches
+    from spring_cell.v6 import SpringV6Config
+
+    # 1. Both YAML configs must stay strictly below petrification (k_shared < 0.60) over full Phase-1 step budgets
+    for yaml_path in (SMOKE_1M_YAML, SCALE_10M_YAML):
+        ec = ExperimentConfig.from_file(yaml_path)
+        assert ec.generation_temperature == 0.8
+        vc = getattr(SpringV6Config, ec.preset)(**ec.model_overrides)
+        assert vc.error_ema_init == 1.0
+        steps_p1 = ec.phases[0].train_bytes // (ec.batch_size * (ec.chunk_bytes - 1))
+        g_err = math.exp(-0.525 / (2.0 * vc.sigma_e * vc.sigma_e))
+        k_sh = 0.0
+        for _ in range(steps_p1):
+            k_sh += (vc.alpha_k * vc.shared_alpha_k_mult) * (1.0 - k_sh) * g_err
+        assert k_sh < 0.60, f"{yaml_path.name} petrifies shared backbone: k_shared={k_sh:.3f} over {steps_p1} steps"
+
+    # 2. Stride-(chunk_bytes - 1) overlap preserves boundary byte 255 across consecutive chunks (0 dropped bytes)
+    tokens = list(range(4, 4 + 520))
+    batches = pack_tokens_to_batches(tokens, batch_size=1, chunk_bytes=256, drop_last=True)
+    assert len(batches) == 2
+    assert int(batches[0][0, -1].item()) == int(batches[1][0, 0].item()) == 4 + 255
+
+    # 3. Colab cells 3 & 4 must BOTH run unbuffered python (-u / PYTHONUNBUFFERED=1)
+    nb_cells = json.loads(COLAB_NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+    runner_cells = ["".join(c.get("source", [])) for c in nb_cells if "experiments.runner" in "".join(c.get("source", []))]
+    assert len(runner_cells) == 2
+    for cell_src in runner_cells:
+        assert "PYTHONUNBUFFERED=1" in cell_src and "python -u -m experiments.runner" in cell_src
+
+    # 4. runner.py emits flushed phase progress logs (no cuda_smoke=None) and records sampled (0.8) + greedy completions
+    cfg = ExperimentConfig.from_dict({**ExperimentConfig.from_file(SMOKE_1M_YAML).to_dict(), "profile_steps": 0})
+    metrics = run_experiment(cfg, offline_smoke=True, output_dir_override=tmp_path / "prog", device_override="cpu")
+    stdout = capsys.readouterr().out
+    assert "cuda_smoke=None" not in stdout and "cuda_smoke=cuda_unavailable" in stdout
+    assert "[Phase 1/3" in stdout and "[Phase 3/3" in stdout and "[Hot-Plug]" in stdout
+    assert float(metrics["generation_temperature"]) == 0.8
+    assert set(metrics["generated_samples_greedy"].keys()) == {"prose", "math", "code"}

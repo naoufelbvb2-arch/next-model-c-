@@ -5,7 +5,7 @@ Implements Spec Section 5:
   - Non-oracle prototype router over sliding context `c_m`: `score = cos(c_hat, p_hat) + b_bal`.
   - Locked experts (`k_eff >= k_locked_threshold`) freeze `p_e` bitwise and fix `b_bal[e] = 0.0`.
   - Scoped Bias Balancing restricted strictly to plastic `ACTIVE` experts.
-  - Per-expert `float64` cosine Z-score novelty detection + concept-normalized `tau` + Zero-Gate Full-Rank Silent Wake.
+  - Per-expert `float64` cosine Z-score novelty detection + step-based `tau` + Zero-Gate Full-Rank Silent Wake.
   - All hot-path methods (`forward`, `backward_local`, `spring_update`) are Zero-Autograd & Zero-Sync.
 """
 
@@ -36,6 +36,11 @@ _STATE_NAMES: dict[int, str] = {
     EXPERT_LOCKED: "LOCKED",
 }
 _ROUTE_TEMP: float = 4.0
+_COS_VAR_FLOOR: float = 2.25e-4  # std floor = 0.015 for English-heavy domain-shift sensitivity
+_COS_EMA_RHO: float = 0.20       # cosine envelope EMA rate (fast warm-up decay, low lag)
+_OUTLIER_Z_CUTOFF: float = 3.0   # 0.13% Gaussian tail guard (prevents calibration truncation ratchet)
+_EXCESS_Z_MARGIN: float = 1.0    # relu(z_drop - 1.0) -> IID N(0,1) baseline = 0.0833
+_NOVEL_PERSIST_STEPS: int = 3    # consecutive novel steps required before waking (rejects 1-2 step outlier batches)
 
 
 class _SpringFFNExpert:
@@ -226,11 +231,15 @@ class ContinualSpringMoE:
         slot_j, _ = l2_normalize_with_radius(slot_j, cfg.l2_norm_eps)
         self._slot_jitter: torch.Tensor = slot_j
 
-        # Per-expert float64 cosine Z-score novelty statistics & cooldown counter (zero-sync).
+        # Per-expert float64 cosine Z-score novelty statistics & step cooldown counter (zero-sync).
         self.cos_mean: torch.Tensor = torch.zeros((self._n_experts,), device=device, dtype=torch.float64, requires_grad=False)
         self.cos_var: torch.Tensor = torch.full((self._n_experts,), 0.04, device=device, dtype=torch.float64, requires_grad=False)
         self.cos_count: torch.Tensor = torch.zeros((self._n_experts,), device=device, dtype=torch.int64, requires_grad=False)
-        self.cooldown_concepts: torch.Tensor = torch.zeros((), device=device, dtype=torch.int64, requires_grad=False)
+        self.cooldown_steps: torch.Tensor = torch.zeros((), device=device, dtype=torch.int64, requires_grad=False)
+        self.novel_streak: torch.Tensor = torch.zeros((), device=device, dtype=torch.int64, requires_grad=False)
+        self.e_shift_ref: torch.Tensor = torch.tensor(
+            cfg.error_ema_init, device=device, dtype=torch.float64, requires_grad=False
+        )
         self.last_route_weights: torch.Tensor = torch.zeros(
             (1, 1, self._n_experts), device=device, dtype=cfg.torch_compute_dtype, requires_grad=False
         )
@@ -290,7 +299,7 @@ class ContinualSpringMoE:
         g_route.scatter_(-1, top_idx, w_top)
 
         # Maturing experts stay OUTSIDE top_k competition with Zero-Gate Silent Wake ramp a_e(0) = 0.0.
-        a_mat = torch.clamp(self.tau.to(compute_dtype) / float(cfg.t_ramp_concepts), 0.0, 1.0)
+        a_mat = torch.clamp(self.tau.to(compute_dtype) / float(cfg.t_ramp_steps), 0.0, 1.0)
         w_mat = torch.where(
             valid_mask.unsqueeze(-1) & is_mat.view(1, 1, n_e),
             a_mat.view(1, 1, n_e),
@@ -380,7 +389,10 @@ class ContinualSpringMoE:
         grads_pack: dict[str, object],
         cache: dict[str, object],
         lr: float | torch.Tensor,
+        e_norm: torch.Tensor,
         e_norm_ema: torch.Tensor,
+        e_fast_prev: torch.Tensor,
+        e_fast_ema: torch.Tensor,
         backbone_plasticity: torch.Tensor | None,
     ) -> None:
         """Zero-sync spring updates, locked-key freeze, scoped bias balancing, cosine Z-score novelty & lifecycle."""
@@ -437,9 +449,13 @@ class ContinualSpringMoE:
         lr_mat_t = torch.tensor(cfg.eta_mat, device=dev, dtype=mdt)
         for e_idx, exp in enumerate(self.experts):
             st_e = self.states[e_idx]
-            active_e = (st_e != EXPERT_DORMANT) & (eff_counts[e_idx] > 0)
+            # Maturing experts at tau == 0 have zero gate & zero grad; keep W, W0, K, U bitwise frozen on wake step.
+            active_e = (
+                (st_e != EXPERT_DORMANT)
+                & ((st_e != EXPERT_MATURING) | (self.tau[e_idx] > 0))
+                & (eff_counts[e_idx] > 0)
+            )
             gate_e = active_e.to(mdt)
-            # Maturing experts at tau > 0 update weights; at tau == 0 their gate is 0 so grads are 0 (no-op).
             lr_e = torch.where(st_e == EXPERT_MATURING, lr_mat_t, lr_base)
 
             mask_e_f = torch.where(st_e == EXPERT_MATURING, valid_f, route_mask[:, :, e_idx].to(dt))
@@ -453,7 +469,43 @@ class ContinualSpringMoE:
             )
             k_eff_experts[e_idx] = ke
 
-        # 3. Prototype Key Update (LOCKED and DORMANT keys remain BITWISE FROZEN!)
+        # 3. Per-Expert Float64 Excess-Tail Cosine Novelty & Dual-EMA Shift Detection (computed BEFORE prototype updates)
+        valid_f64 = valid_mask.to(torch.float64)
+        valid_cnt_f64 = valid_f64.sum().clamp(min=1.0)
+        bc_f64 = torch.where(valid_mask & torch.isfinite(best_cos), best_cos.to(torch.float64), 0.0)
+        mu_best = self.cos_mean.gather(0, best_idx.reshape(-1)).reshape(best_idx.shape)
+        std_best = torch.sqrt(
+            self.cos_var.gather(0, best_idx.reshape(-1)).reshape(best_idx.shape).clamp(min=_COS_VAR_FLOOR)
+        )
+        cnt_best = self.cos_count.gather(0, best_idx.reshape(-1)).reshape(best_idx.shape)
+        calibrated = (cnt_best >= 16) & valid_mask
+        cal_f64 = calibrated.to(torch.float64)
+        z_drop = torch.where(calibrated, (mu_best - bc_f64) / std_best, 0.0)
+        # Excess tail above 1 sigma (IID N(0,1) expectation = 0.0833 vs z_novel = 0.35) prevents IID latch-up.
+        excess_z = torch.clamp(z_drop - _EXCESS_Z_MARGIN, min=0.0)
+        cal_cnt = cal_f64.sum()
+        # Fraction-weighted excess z-drop drops naturally once newly graduated experts absorb a new domain's tokens.
+        novel_score = (excess_z * cal_f64).sum() / valid_cnt_f64
+        has_calibrated = cal_cnt > 0.0
+        # Dual-EMA error spike: detects sustained rise (fast > slow while current batch stays above slow),
+        # step-0 jump (e_norm > fast_prev + delta_err), and continuation above latched pre-shift baseline `e_shift_ref`.
+        err_spike = (
+            ((e_fast_ema > (e_norm_ema + cfg.delta_err)) & (e_norm > e_norm_ema))
+            | (e_norm > (e_fast_prev + cfg.delta_err))
+            | ((self.novel_streak > 0) & (e_norm > (self.e_shift_ref + 0.75 * cfg.delta_err)))
+        )
+        is_novel_batch = has_calibrated & (novel_score > cfg.z_novel)
+        # Sustained error regime shift: catches English-prefixed domains (e.g., Alpaca Python) whose cosine
+        # overlaps existing English+Math experts while prediction error stays >= 1.5*delta_err above slow baseline.
+        is_err_regime = (
+            has_calibrated
+            & (e_fast_ema > (e_norm_ema + 1.5 * cfg.delta_err))
+            & (e_norm > (e_norm_ema + 1.5 * cfg.delta_err))
+        )
+        is_shift = (is_novel_batch & err_spike) | is_err_regime
+        is_familiar_bool = ~is_shift
+
+        # 4. Prototype Key Update (LOCKED and DORMANT keys remain BITWISE FROZEN; unlocked ACTIVE lag-protected)
         c_hat_m = c_hat.to(mdt)
         mean_c_all = (c_hat_m * valid_mask.to(mdt).unsqueeze(-1)).sum(dim=(0, 1)) / valid_mask.to(mdt).sum().clamp(min=1.0)
         # Routed mean context per expert (E, d_route)
@@ -463,7 +515,8 @@ class ContinualSpringMoE:
         target_c = torch.where(is_mat_mask.unsqueeze(-1), mean_c_all.unsqueeze(0).expand(n_e, -1), routed_c_mean)
 
         # First-step prototype snap for newly woken MATURING experts (with per-slot symmetry breaking); EMA thereafter.
-        plastic_proto = (is_act_mask | is_mat_mask) & (eff_counts > 0)
+        # Gate unlocked ACTIVE prototypes by familiarity so they do not chase novel domains during EMA lag.
+        plastic_proto = ((is_act_mask & is_familiar_bool) | is_mat_mask) & (eff_counts > 0)
         is_first_snap = is_mat_mask & (self.proto_steps == 0) & (eff_counts > 0)
         snapped_target = target_c + 0.20 * self._slot_jitter
         eff_target = torch.where(is_first_snap.unsqueeze(-1), snapped_target, target_c)
@@ -477,7 +530,7 @@ class ContinualSpringMoE:
         self.prototypes = torch.where(plastic_proto.unsqueeze(-1), p_cand_norm, self.prototypes)
         self.proto_steps = self.proto_steps + plastic_proto.to(torch.int64) * eff_counts
 
-        # 4. Scoped Bias Balancing (STRICTLY plastic ACTIVE experts; frozen when 0 concepts; LOCKED & DORMANT = 0.0)
+        # 5. Scoped Bias Balancing (STRICTLY plastic ACTIVE experts; frozen when 0 concepts; LOCKED & DORMANT = 0.0)
         n_plastic_act = is_act_mask.to(mdt).sum()
         has_plastic_act = ((n_plastic_act > 0.0) & (n_valid_concepts > 0)).to(mdt)
         target_load = 1.0 / n_plastic_act.clamp(min=1.0)
@@ -486,38 +539,35 @@ class ContinualSpringMoE:
         b_cand = torch.clamp(self.b_bal + has_plastic_act * cfg.bal_lr * (target_load - actual_load), -cfg.bal_clip, cfg.bal_clip)
         self.b_bal = torch.where(is_act_mask, b_cand, 0.0)
 
-        # 5. Per-Expert Float64 Cosine Z-Score Novelty & Calibration (zero-sync)
-        valid_f64 = valid_mask.to(torch.float64)
-        valid_cnt_f64 = valid_f64.sum().clamp(min=1.0)
-        bc_f64 = torch.where(valid_mask & torch.isfinite(best_cos), best_cos.to(torch.float64), 0.0)
-        mu_best = self.cos_mean.gather(0, best_idx.reshape(-1)).reshape(best_idx.shape)
-        std_best = torch.sqrt(self.cos_var.gather(0, best_idx.reshape(-1)).reshape(best_idx.shape).clamp(min=0.0025))
-        cnt_best = self.cos_count.gather(0, best_idx.reshape(-1)).reshape(best_idx.shape)
-        calibrated = (cnt_best >= 16) & valid_mask
-        z_drop = torch.where(calibrated, (mu_best - bc_f64) / std_best, 0.0)
-        cal_cnt = calibrated.to(torch.float64).sum()
-        mean_z_drop = (z_drop * calibrated.to(torch.float64)).sum() / cal_cnt.clamp(min=1.0)
-        has_calibrated = cal_cnt > 0.0
-
-        # Calibrate per-expert cosine envelope on familiar (low-error, non-outlier) routed concepts
-        is_familiar = (e_norm_ema <= cfg.theta_err).to(torch.float64)
-        non_outlier = ~(calibrated & (z_drop > cfg.z_novel))
+        # 6. Calibrate per-expert cosine envelope strictly when familiar (unbiased total variance, 3-sigma guard)
+        is_familiar = is_familiar_bool.to(torch.float64)
+        non_outlier = ~(calibrated & (z_drop > _OUTLIER_Z_CUTOFF))
         for e_idx in range(n_e):
             is_winner_e = valid_mask & (best_idx == e_idx) & torch.isfinite(best_cos) & non_outlier
             wf = is_winner_e.to(torch.float64)
             wc = wf.sum()
-            upd = ((wc > 0.0).to(torch.float64)) * is_familiar
+            # Freeze cosine envelope of already-calibrated LOCKED experts; weight updates by concept support wc/(wc+8)
+            # so 1-3 stray cross-domain concepts cannot drag cos_mean down or inflate cos_var.
+            can_cal_e = (~((self.states[e_idx] == EXPERT_LOCKED) & (self.cos_count[e_idx] >= 16))).to(torch.float64)
+            upd = ((wc > 0.0).to(torch.float64)) * is_familiar * can_cal_e
             m_batch = (bc_f64 * wf).sum() / wc.clamp(min=1.0)
-            v_batch = (((bc_f64 - m_batch) ** 2) * wf).sum() / wc.clamp(min=1.0)
+            v_within = (((bc_f64 - m_batch) ** 2) * wf).sum() / wc.clamp(min=1.0)
             first_c = (self.cos_count[e_idx] == 0).to(torch.float64)
-            rho_c = first_c * 1.0 + (1.0 - first_c) * 0.10
-            self.cos_mean[e_idx] = self.cos_mean[e_idx] + upd * rho_c * (m_batch - self.cos_mean[e_idx])
-            self.cos_var[e_idx] = self.cos_var[e_idx] + upd * rho_c * (v_batch.clamp(min=0.0025) - self.cos_var[e_idx])
+            w_supp = wc / (wc + 8.0)
+            rho_c = first_c * 1.0 + (1.0 - first_c) * (_COS_EMA_RHO * w_supp)
+            delta_m = m_batch - self.cos_mean[e_idx]
+            # Finch (2009) online EMA total variance: captures within + between-batch variance without warm-up inflation.
+            v_cand = (1.0 - rho_c) * (self.cos_var[e_idx] + rho_c * (delta_m ** 2)) + rho_c * v_within
+            self.cos_mean[e_idx] = self.cos_mean[e_idx] + upd * rho_c * delta_m
+            self.cos_var[e_idx] = torch.where(upd > 0.0, v_cand.clamp(min=_COS_VAR_FLOOR), self.cos_var[e_idx])
             self.cos_count[e_idx] = self.cos_count[e_idx] + (upd > 0.0).to(torch.int64) * is_winner_e.to(torch.int64).sum()
 
-        # 6. Concept-Normalized Lifecycle Transitions (MATURING -> ACTIVE -> LOCKED, and Zero-Sync Auto-Wake)
-        self.tau = self.tau + is_mat_mask.to(torch.int64) * eff_counts
-        grad_mask = is_mat_mask & (self.tau >= cfg.t_grace_concepts)
+        # 7. Step-Based Lifecycle Transitions (MATURING -> ACTIVE -> LOCKED, and Zero-Sync Auto-Wake)
+        has_concepts_i64 = (n_valid_concepts > 0).to(torch.int64)
+        any_mat_before = is_mat_mask.any()
+        self.tau = self.tau + is_mat_mask.to(torch.int64) * has_concepts_i64
+        # Graduate strictly AFTER tau == 0 wake step + t_grace_steps (>= t_ramp_steps) ramped gradient steps.
+        grad_mask = is_mat_mask & (self.tau > cfg.t_grace_steps)
         self.states = torch.where(grad_mask, torch.tensor(EXPERT_ACTIVE, device=dev, dtype=torch.int8), self.states)
 
         # Lock ACTIVE experts when stiffness crosses threshold -> bitwise frozen key + b_bal = 0.0
@@ -525,20 +575,35 @@ class ContinualSpringMoE:
         self.states = torch.where(lock_mask, torch.tensor(EXPERT_LOCKED, device=dev, dtype=torch.int8), self.states)
         self.b_bal = torch.where(self.states == EXPERT_LOCKED, 0.0, self.b_bal)
 
-        # Decrement cooldown by active concepts processed
-        self.cooldown_concepts = torch.clamp(self.cooldown_concepts - n_valid_concepts, min=0)
+        # Check readiness BEFORE decrementing so `t_cooldown_steps = N` blocks `N` full post-graduation steps.
+        cooldown_ready = self.cooldown_steps == 0
+        self.cooldown_steps = torch.clamp(
+            self.cooldown_steps - (~any_mat_before).to(torch.int64) * has_concepts_i64, min=0
+        )
+
+        # Multi-step novelty persistence streak (requires dormant capacity & valid concepts; latches pre-shift e_fast_prev)
+        dorm_now = self.states == EXPERT_DORMANT
+        any_dorm = dorm_now.any()
+        has_concepts_bool = n_valid_concepts > 0
+        next_streak = torch.where(
+            is_shift & (~any_mat_before) & cooldown_ready & any_dorm,
+            self.novel_streak + 1,
+            torch.zeros_like(self.novel_streak),
+        )
+        self.e_shift_ref = torch.where(
+            has_concepts_bool & (self.novel_streak == 0) & (next_streak > 0),
+            e_fast_prev,
+            self.e_shift_ref,
+        )
+        self.novel_streak = torch.where(has_concepts_bool, next_streak, self.novel_streak)
 
         # Zero-Sync Novelty Auto-Wake (pure tensor state flip DORMANT -> MATURING with tau=0, a_e(0)=0)
         if cfg.auto_wake:
-            any_mat = (self.states == EXPERT_MATURING).any()
-            dorm_now = self.states == EXPERT_DORMANT
-            any_dorm = dorm_now.any()
             novel_trigger = (
-                has_calibrated
-                & (mean_z_drop > cfg.z_novel)
-                & (e_norm_ema > cfg.theta_err)
-                & (self.cooldown_concepts == 0)
-                & (~any_mat)
+                has_concepts_bool
+                & (self.novel_streak >= _NOVEL_PERSIST_STEPS)
+                & cooldown_ready
+                & (~any_mat_before)
                 & any_dorm
             )
             dorm_rank = torch.cumsum(dorm_now.to(torch.int64), dim=0)
@@ -552,11 +617,13 @@ class ContinualSpringMoE:
             woken_p, _ = l2_normalize_with_radius(mean_c_norm.unsqueeze(0) + 0.20 * self._slot_jitter, cfg.l2_norm_eps)
             self.prototypes = torch.where(wake_mask.unsqueeze(-1), woken_p, self.prototypes)
             self.proto_steps = torch.where(wake_mask, torch.ones_like(self.proto_steps), self.proto_steps)
-            self.cooldown_concepts = torch.where(
-                wake_mask.any(),
-                torch.tensor(cfg.t_cooldown_concepts, device=dev, dtype=torch.int64),
-                self.cooldown_concepts,
+            woke_any = wake_mask.any()
+            self.cooldown_steps = torch.where(
+                woke_any,
+                torch.tensor(cfg.t_cooldown_steps, device=dev, dtype=torch.int64),
+                self.cooldown_steps,
             )
+            self.novel_streak = torch.where(woke_any, torch.zeros_like(self.novel_streak), self.novel_streak)
 
     @torch.no_grad()
     def wake_experts(self, count: int, generator: torch.Generator, init_prototype: torch.Tensor | None = None) -> list[int]:
@@ -581,7 +648,8 @@ class ContinualSpringMoE:
                 p_n, _ = l2_normalize_with_radius(raw_p, self.cfg.l2_norm_eps)
                 self.prototypes[idx] = p_n
                 self.proto_steps[idx] = 0
-        self.cooldown_concepts = torch.tensor(self.cfg.t_cooldown_concepts, device=self.device, dtype=torch.int64)
+        self.cooldown_steps = torch.tensor(self.cfg.t_cooldown_steps, device=self.device, dtype=torch.int64)
+        self.novel_streak.zero_()
         return chosen
 
     @torch.no_grad()
@@ -625,6 +693,7 @@ class ContinualSpringMoE:
             [self.cos_count, torch.zeros((num_new,), device=dev, dtype=torch.int64, requires_grad=False)], dim=0
         )
         self._n_experts = old_n + num_new
+        self.novel_streak.zero_()
         return list(range(old_n, self._n_experts))
 
     @torch.no_grad()
@@ -669,7 +738,8 @@ class ContinualSpringMoE:
         total = self.shared_expert.memory_bytes() + sum(e.memory_bytes() for e in self.experts)
         for t in (
             self.states, self.tau, self.proto_steps, self.b_bal, self.prototypes,
-            self._slot_jitter, self.cos_mean, self.cos_var, self.cos_count, self.cooldown_concepts,
+            self._slot_jitter, self.cos_mean, self.cos_var, self.cos_count,
+            self.cooldown_steps, self.novel_streak, self.e_shift_ref,
         ):
             total += int(t.nelement() * t.element_size())
         if self.last_route_weights is not None:
@@ -689,7 +759,9 @@ class ContinualSpringMoE:
         out[f"{prefix}cos_mean"] = self.cos_mean
         out[f"{prefix}cos_var"] = self.cos_var
         out[f"{prefix}cos_count"] = self.cos_count
-        out[f"{prefix}cooldown_concepts"] = self.cooldown_concepts
+        out[f"{prefix}cooldown_steps"] = self.cooldown_steps
+        out[f"{prefix}novel_streak"] = self.novel_streak
+        out[f"{prefix}e_shift_ref"] = self.e_shift_ref
         return out
 
     @torch.no_grad()
@@ -712,4 +784,9 @@ class ContinualSpringMoE:
         self.cos_mean = arrays[f"{prefix}cos_mean"].to(device=self.device, dtype=torch.float64)
         self.cos_var = arrays[f"{prefix}cos_var"].to(device=self.device, dtype=torch.float64)
         self.cos_count = arrays[f"{prefix}cos_count"].to(device=self.device, dtype=torch.int64)
-        self.cooldown_concepts = arrays[f"{prefix}cooldown_concepts"].to(device=self.device, dtype=torch.int64)
+        for req in ("cooldown_steps", "novel_streak", "e_shift_ref"):
+            if f"{prefix}{req}" not in arrays:
+                raise ValueError(f"Incompatible Level 6A checkpoint missing '{prefix}{req}'.")
+        self.cooldown_steps = arrays[f"{prefix}cooldown_steps"].to(device=self.device, dtype=torch.int64)
+        self.novel_streak = arrays[f"{prefix}novel_streak"].to(device=self.device, dtype=torch.int64)
+        self.e_shift_ref = arrays[f"{prefix}e_shift_ref"].to(device=self.device, dtype=torch.float64)
