@@ -25,6 +25,13 @@ from spring_cell.v6 import (
 )
 
 from .config import ExperimentConfig
+from .transformer_baseline import (
+    ByteDenseTransformer,
+    TransformerConfig,
+    build_transformer_optimizer,
+    load_transformer_checkpoint,
+    save_transformer_checkpoint,
+)
 
 _LN2: float = math.log(2.0)
 
@@ -62,6 +69,10 @@ class BenchmarkModel(ABC):
     @property
     @abstractmethod
     def tokenizer(self) -> ByteStreamTokenizer: ...
+
+    @property
+    def checkpoint_ext(self) -> str:
+        return ".npz"
 
     @abstractmethod
     def reset_state(self, batch_size: int) -> None: ...
@@ -202,10 +213,175 @@ class SpringV6Adapter(BenchmarkModel):
         return cls(net)
 
 
+class DenseTransformerAdapter(BenchmarkModel):
+    """`BenchmarkModel` adapter wrapping the Level 6D LLaMA-style `ByteDenseTransformer` + `AdamW` baseline."""
+
+    def __init__(
+        self,
+        model: ByteDenseTransformer,
+        optimizer: torch.optim.AdamW,
+        generator: torch.Generator,
+        optimizer_steps: int = 0,
+    ) -> None:
+        self.model: ByteDenseTransformer = model
+        self.optimizer: torch.optim.AdamW = optimizer
+        self._gen: torch.Generator = generator
+        self._opt_steps: int = int(optimizer_steps)
+        self._tokenizer: ByteStreamTokenizer = ByteStreamTokenizer()
+        self._device: torch.device = model.config.torch_device
+        self._use_bf16: bool = model.config.compute_dtype == "bfloat16"
+
+    @classmethod
+    def from_experiment_config(cls, cfg: ExperimentConfig) -> DenseTransformerAdapter:
+        dev = resolve_device(cfg.device)
+        dt = resolve_compute_dtype(cfg.compute_dtype, dev)
+        preset_fn = getattr(TransformerConfig, cfg.preset)
+        t_cfg: TransformerConfig = preset_fn(device=dev, compute_dtype=dt, **cfg.model_overrides)
+        model = ByteDenseTransformer(t_cfg, seed=cfg.seed)
+        optimizer = build_transformer_optimizer(model)
+        gen = torch.Generator(device=t_cfg.torch_device)
+        gen.manual_seed(cfg.seed)
+        return cls(model=model, optimizer=optimizer, generator=gen, optimizer_steps=0)
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    @property
+    def tokenizer(self) -> ByteStreamTokenizer:
+        return self._tokenizer
+
+    @property
+    def checkpoint_ext(self) -> str:
+        return ".pt"
+
+    def reset_state(self, batch_size: int) -> None:
+        # Stateless causal attention across chunks (no recurrent working state to clear).
+        return
+
+    def train_chunk(self, byte_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        ids = byte_ids.to(device=self._device, dtype=torch.long)
+        if ids.shape[1] < 2:
+            raise ValueError("byte_ids must have length >= 2.")
+        inp = ids[:, :-1]
+        tgt = ids[:, 1:]
+        pm = inp == PAD_ID
+        act = (~pm) & (tgt != PAD_ID)
+
+        self.model.train()
+        self.optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=self._device.type, dtype=torch.bfloat16, enabled=self._use_bf16):
+            logits = self.model(inp)
+        log_probs = torch.log_softmax(logits.float(), dim=-1)
+        safe_tgt = torch.where(act, tgt, 0)
+        nll = -log_probs.gather(2, safe_tgt.unsqueeze(-1)).squeeze(-1)
+        act_f = act.to(torch.float32)
+        loss = (nll * act_f).sum() / act_f.sum().clamp(min=1.0)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.model.config.grad_clip)
+        self.optimizer.step()
+        self._opt_steps += 1
+
+        active_bytes = (~pm).to(torch.int64).sum()
+        return active_bytes, active_bytes
+
+    @torch.no_grad()
+    def evaluate_bpb(self, batches: Sequence[torch.Tensor]) -> dict[str, float]:
+        if not batches:
+            raise ValueError("evaluate_bpb received an empty batch list.")
+        was_training = self.model.training
+        self.model.eval()
+        total_nll = 0.0
+        total_active = 0
+        total_bytes = 0
+        log_vocab = math.log(float(self.model.config.vocab_size))
+        try:
+            for batch in batches:
+                ids = batch.to(device=self._device, dtype=torch.long)
+                inp = ids[:, :-1]
+                tgt = ids[:, 1:]
+                pm = inp == PAD_ID
+                act = (~pm) & (tgt != PAD_ID)
+                with torch.amp.autocast(device_type=self._device.type, dtype=torch.bfloat16, enabled=self._use_bf16):
+                    logits = self.model(inp)
+                lp_f64 = torch.log_softmax(logits.to(torch.float64), dim=-1)
+                safe_tgt = torch.where(act, tgt, 0)
+                nll = -lp_f64.gather(2, safe_tgt.unsqueeze(-1)).squeeze(-1)
+                total_nll += float((nll * act.to(torch.float64)).sum().detach().cpu().item())
+                total_active += int(act.sum().detach().cpu().item())
+                total_bytes += int((~pm).sum().detach().cpu().item())
+        finally:
+            if was_training:
+                self.model.train()
+
+        mean_ce = total_nll / max(1, total_active)
+        return {
+            "ce": mean_ce,
+            "bpb": mean_ce / _LN2,
+            "e_norm": mean_ce / log_vocab,
+            "compression_ratio": 1.0,
+            "bytes": float(total_bytes),
+            "patches": float(total_bytes),
+        }
+
+    @torch.no_grad()
+    def forward_probs(self, byte_ids: torch.Tensor) -> torch.Tensor:
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            ids = byte_ids.to(device=self._device, dtype=torch.long)
+            with torch.amp.autocast(device_type=self._device.type, dtype=torch.bfloat16, enabled=self._use_bf16):
+                logits = self.model(ids)
+            return torch.softmax(logits.float(), dim=-1)
+        finally:
+            if was_training:
+                self.model.train()
+
+    def relax(self, steps: int) -> None:
+        return
+
+    def hot_plug_experts(self, num_new: int) -> None:
+        return None
+
+    def generate_text(self, prompt: str, max_new_bytes: int, temperature: float = 0.0) -> str:
+        gen_ids = self.model.generate(
+            prompt,
+            max_new_bytes=max_new_bytes,
+            temperature=temperature,
+            tokenizer=self._tokenizer,
+            generator=self._gen,
+            use_bf16=self._use_bf16,
+        )
+        return self._tokenizer.decode(gen_ids)
+
+    def capacity_report(self) -> dict[str, Any]:
+        return {
+            "model_kind": "dense_transformer",
+            "fixed_capacity": True,
+            "total_params": self.model.parameter_breakdown()["total_params"],
+            "optimizer_steps": self._opt_steps,
+            "mean_k_backbone": 0.0,
+            "layers": [],
+        }
+
+    def parameter_breakdown(self) -> dict[str, Any]:
+        return self.model.parameter_breakdown()
+
+    def save_checkpoint(self, path: str | Path) -> Path:
+        return save_transformer_checkpoint(path, self.model, self.optimizer, self._gen, self._opt_steps)
+
+    @classmethod
+    def load_checkpoint(cls, path: str | Path, device: str, compute_dtype: str) -> DenseTransformerAdapter:
+        model, opt, gen, opt_steps = load_transformer_checkpoint(path, device=device, compute_dtype=compute_dtype)
+        return cls(model=model, optimizer=opt, generator=gen, optimizer_steps=opt_steps)
+
+
 def build_model(cfg: ExperimentConfig) -> BenchmarkModel:
     """Instantiate the configured `BenchmarkModel` adapter."""
     if cfg.model_kind == "spring_v6":
         return SpringV6Adapter.from_experiment_config(cfg)
+    if cfg.model_kind == "dense_transformer":
+        return DenseTransformerAdapter.from_experiment_config(cfg)
     raise ValueError(f"Unsupported model_kind: {cfg.model_kind!r}.")
 
 
@@ -215,6 +391,8 @@ def load_model_checkpoint(cfg: ExperimentConfig, path: str | Path) -> BenchmarkM
     dt = resolve_compute_dtype(cfg.compute_dtype, dev)
     if cfg.model_kind == "spring_v6":
         return SpringV6Adapter.load_checkpoint(path, device=dev, compute_dtype=dt)
+    if cfg.model_kind == "dense_transformer":
+        return DenseTransformerAdapter.load_checkpoint(path, device=dev, compute_dtype=dt)
     raise ValueError(f"Unsupported model_kind: {cfg.model_kind!r}.")
 
 

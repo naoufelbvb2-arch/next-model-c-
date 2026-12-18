@@ -274,7 +274,7 @@ def test_L6B_06_stiffness_kinetics_stride_overlap_and_flushed_progress(
     # 3. Colab cells 3 & 4 must BOTH run unbuffered python (-u / PYTHONUNBUFFERED=1)
     nb_cells = json.loads(COLAB_NOTEBOOK.read_text(encoding="utf-8"))["cells"]
     runner_cells = ["".join(c.get("source", [])) for c in nb_cells if "experiments.runner" in "".join(c.get("source", []))]
-    assert len(runner_cells) == 2
+    assert len(runner_cells) >= 2
     for cell_src in runner_cells:
         assert "PYTHONUNBUFFERED=1" in cell_src and "python -u -m experiments.runner" in cell_src
 

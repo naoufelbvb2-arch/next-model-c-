@@ -51,21 +51,36 @@ def _apply_offline_smoke_overrides(cfg: ExperimentConfig) -> ExperimentConfig:
         for p in cfg.phases
     )
     overrides = dict(cfg.model_overrides)
-    overrides.update(
-        {
-            "d_byte": 16,
-            "d_vocab_head": 16,
-            "depth": 1,
-            "d_model": 16,
-            "n_heads": 2,
-            "d_head": 8,
-            "d_ff": 16,
-            "n_routed_experts": 4,
-            "init_active_experts": 2,
-            "top_k_experts": 2,
-            "sketch_dim": 16,
-        }
-    )
+    if cfg.model_kind == "dense_transformer":
+        overrides.update(
+            {
+                "d_model": 32,
+                "n_layers": 1,
+                "n_heads": 2,
+                "d_ff": 64,
+                "max_seq_len": 64,
+            }
+        )
+        hot_plug = 0
+        relax_s = 0
+    else:
+        overrides.update(
+            {
+                "d_byte": 16,
+                "d_vocab_head": 16,
+                "depth": 1,
+                "d_model": 16,
+                "n_heads": 2,
+                "d_head": 8,
+                "d_ff": 16,
+                "n_routed_experts": 4,
+                "init_active_experts": 2,
+                "top_k_experts": 2,
+                "sketch_dim": 16,
+            }
+        )
+        hot_plug = cfg.hot_plug_before_phase3
+        relax_s = 1
     return replace(
         cfg,
         preset="preset_mini",
@@ -75,7 +90,8 @@ def _apply_offline_smoke_overrides(cfg: ExperimentConfig) -> ExperimentConfig:
         batch_size=2,
         chunk_bytes=8,
         eval_batch_size=2,
-        relax_steps=1,
+        hot_plug_before_phase3=hot_plug,
+        relax_steps=relax_s,
         checkpoint_every_steps=0,
         profile_warmup_steps=min(cfg.profile_warmup_steps, 1),
         profile_steps=min(cfg.profile_steps, 1),
@@ -146,9 +162,13 @@ def run_experiment(
     resolved_dt = resolve_compute_dtype(eff_cfg.compute_dtype, resolved_dev)
     cfg_hash = _config_sha256(eff_cfg)
 
-    # 1. Mandatory pre-training CUDA Smoke & Triton Parity/Speed Gates when running on GPU
-    cuda_smoke = run_cuda_smoke_check(device=resolved_dev, compute_dtype=resolved_dt)
-    triton_gate = run_triton_parity_and_speed_gate(device=resolved_dev, compute_dtype=resolved_dt)
+    # 1. Mandatory pre-training CUDA Smoke & Triton Parity/Speed Gates for SpringV6 on GPU
+    if eff_cfg.model_kind == "spring_v6":
+        cuda_smoke = run_cuda_smoke_check(device=resolved_dev, compute_dtype=resolved_dt)
+        triton_gate = run_triton_parity_and_speed_gate(device=resolved_dev, compute_dtype=resolved_dt)
+    else:
+        cuda_smoke = {"ran": False, "passed": True, "reason": f"not_applicable_{eff_cfg.model_kind}"}
+        triton_gate = {"ran": False, "parity_passed": True, "reason": f"not_applicable_{eff_cfg.model_kind}"}
     smoke_status = (
         "passed"
         if cuda_smoke.get("ran") and cuda_smoke.get("passed")
@@ -208,7 +228,7 @@ def run_experiment(
             "phase_stats": [],
             "capacity_by_phase": [],
             "hot_plug_done": False,
-            "hot_plug_max_diff": None,
+            "hot_plug_max_diff": 0.0 if eff_cfg.hot_plug_before_phase3 == 0 else None,
             "profiler": {"ran": False, "top_ops": []},
             "cuda_smoke": cuda_smoke,
             "triton_gate": triton_gate,
@@ -273,7 +293,7 @@ def run_experiment(
                     f"[Hot-Plug] +{eff_cfg.hot_plug_before_phase3} experts before Phase 3 | max_diff={hp_diff:.3e}",
                     flush=True,
                 )
-                ckpt_hp = model.save_checkpoint(out_dir / "phase2_hotplugged.npz")
+                ckpt_hp = model.save_checkpoint(out_dir / f"phase2_hotplugged{model.checkpoint_ext}")
                 state["last_checkpoint"] = ckpt_hp.name
             state["hot_plug_done"] = True
             atomic_write_json(state_path, state)
@@ -333,7 +353,7 @@ def run_experiment(
                 patches_acc.zero_()
                 t_loop0 = now
 
-                ckpt_mid = model.save_checkpoint(out_dir / f"phase{phase_num}_latest.npz")
+                ckpt_mid = model.save_checkpoint(out_dir / f"phase{phase_num}_latest{model.checkpoint_ext}")
                 state["in_phase_step"] = step_idx + 1
                 state["in_phase_bytes"] = bytes_seen
                 state["in_phase_patches"] = patches_seen
@@ -351,7 +371,7 @@ def run_experiment(
             model.relax(steps=eff_cfg.relax_steps)
 
         # Save phase-end atomic checkpoint before read-only validation
-        ckpt_final = model.save_checkpoint(out_dir / f"phase{phase_num}_final.npz")
+        ckpt_final = model.save_checkpoint(out_dir / f"phase{phase_num}_final{model.checkpoint_ext}")
         val_bpbs, val_crs = _evaluate_all_domains(model, val_batches_all)
 
         state["val_bpb_matrix"].append(val_bpbs)

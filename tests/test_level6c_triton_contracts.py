@@ -276,7 +276,8 @@ def test_L6C_03_triton_gate_schema_and_cpu_skip(
     # Colab notebook Cell 5 must remain valid JSON and display `"triton_gate"`
     nb = json.loads(COLAB_NOTEBOOK.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
-    cell5_src = "".join(nb["cells"][-1].get("source", []))
+    cell5 = next(c for c in nb["cells"] if c.get("id") == "cell-5-report")
+    cell5_src = "".join(cell5.get("source", []))
     assert '"triton_gate"' in cell5_src
 
 

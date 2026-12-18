@@ -2,7 +2,7 @@
 
 **Rule of truth:** Code in `src/spring_cell/` and `tests/` is authoritative. Historical spec files in `docs/specs/` and `docs/archive/` are preserved verbatim; any verified divergence from locked code is recorded in Section 3 below.
 
-## 1. Canonical Level Map (`328` Tests Total)
+## 1. Canonical Level Map (`332` Tests Total)
 
 | Level | Locked Version *(also schema, 5A–6B)* | Status | Source Files (`src/spring_cell/` for 1–6A; `experiments/` for 6B) | Tests (`tests/`) | Canonical Spec |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -16,7 +16,8 @@
 | **5C** | `5.3.2-locked` | Frozen baseline | `torch_realtext_tokenizer.py`, `torch_realtext_config.py`, `torch_realtext_layer.py`, `torch_realtext_network.py` | `test_level5c_contracts.py` (23), `test_level5c_invariants.py` (6), `test_level5c_continual.py` (1) — **30** | [`docs/specs/level5c_torch_realtext_spec.md`](specs/level5c_torch_realtext_spec.md) |
 | **6A** | `6.0.0-locked` | Active core | `v6/__init__.py`, `v6/config.py`, `v6/springs.py`, `v6/hourglass.py`, `v6/gated_delta.py`, `v6/spring_moe.py`, `v6/network.py`, `v6/triton_kernels.py` | `test_level6a_contracts.py` (35), `test_level6a_invariants.py` (6), `test_level6a_continual.py` (1) — **42** | [`docs/specs/level6a_v6_core_spec.md`](specs/level6a_v6_core_spec.md) |
 | **6B** | `6.1.0-locked` | Active harness | `experiments/{__init__,config,datasets,adapters,telemetry,runner}.py`, `experiments/configs/{smoke_1m_v6,scale_10m_v6}.yaml`, `notebooks/colab_level6b.ipynb` | `test_level6b_workflow.py` (6) — **6** | [`docs/specs/level6b_experiment_workflow_spec.md`](specs/level6b_experiment_workflow_spec.md) |
-| **6C** | `6.2.0-locked` | Active Triton accel | `v6/triton_kernels.py` *(wired into `v6/{config,gated_delta,hourglass,network,spring_moe,__init__}.py` & `experiments/{adapters,runner}.py`)* | `test_level6c_triton_contracts.py` (4; `test_L6C_04` CUDA+Triton) — **4** | [`docs/specs/level6c_triton_kernels_spec.md`](specs/level6c_triton_kernels_spec.md) |
+| **6C** | `6.2.0-locked` | Locked (`v6.2.0-locked` on `438f03b`; A100 verified: `4.77e-7` fp32 parity, `7.19x` speedup, `100%` auto-wake, `3.6602` 10M Val BPB) | `v6/triton_kernels.py` *(wired into `v6/{config,gated_delta,hourglass,network,spring_moe,__init__}.py` & `experiments/{adapters,runner}.py`)* | `test_level6c_triton_contracts.py` (4; `test_L6C_04` CUDA+Triton) — **4** | [`docs/specs/level6c_triton_kernels_spec.md`](specs/level6c_triton_kernels_spec.md) |
+| **6D** | `6.3.0-locked` | Active benchmark | `experiments/{transformer_baseline,compare}.py`, `experiments/configs/{smoke_1m,scale_10m}_transformer.yaml` *(wired into `experiments/{config,adapters,runner}.py` & `notebooks/colab_level6b.ipynb`)* | `test_level6d_transformer_benchmark.py` (4) — **4** | [`docs/specs/level6d_dense_transformer_benchmark_spec.md`](specs/level6d_dense_transformer_benchmark_spec.md) |
 
 ## 2. Archived Drafts & Duplicates (`docs/archive/`)
 
@@ -32,6 +33,7 @@
 | [`docs/archive/6a_spring_pc_v6_0_0_locked.md`](archive/6a_spring_pc_v6_0_0_locked.md) | Byte-identical duplicate of locked Level 6A upload | `docs/specs/level6a_v6_core_spec.md` (`6.0.0-locked`) |
 | [`docs/archive/6b_colab_a100_v6_1_0_locked.md`](archive/6b_colab_a100_v6_1_0_locked.md) | Byte-identical duplicate of locked Level 6B upload | `docs/specs/level6b_experiment_workflow_spec.md` (`6.1.0-locked`) |
 | [`docs/archive/6c_triton_v6_2_0_locked.md`](archive/6c_triton_v6_2_0_locked.md) | Byte-identical duplicate of locked Level 6C upload | `docs/specs/level6c_triton_kernels_spec.md` (`6.2.0-locked`) |
+| [`docs/archive/6d_springv6_10m_dense_transformer_10m_v6_3_0_locked.md`](archive/6d_springv6_10m_dense_transformer_10m_v6_3_0_locked.md) | Byte-identical duplicate of locked Level 6D upload | `docs/specs/level6d_dense_transformer_benchmark_spec.md` (`6.3.0-locked`) |
 
 ## 3. Verified Spec & Docstring Errata
 
@@ -48,3 +50,4 @@
 | `src/spring_cell/torch_realtext_config.py:33` | Defines 63 total fields (59 inherited via 6-level MRO + 4 new: `embed_dim`, `proj_seed`, `device`, `dtype`). | 8 inherited fields (`theta_z`, `sigma_init`, `activation`, `selectivity_mode`, `lambda_bank`, `lambda_ctx`, `w_init_gain`, `ce_eps`) are unused at runtime in Level 5C (`activation` hardcodes `tanh`). |
 | `docs/specs/level6a_v6_core_spec.md:42` | Mentions an `L_min = 1` boundary exception on whitespace/newlines. | Locked code (`src/spring_cell/v6/hourglass.py:682-686`) enforces `l_curr >= cfg.patch_l_min` on newlines and `max(3, cfg.patch_l_min)` on whitespace delimiters to guarantee overflow-free `c_cap = max(1, 1 + (T - 1) // L_min)` without host sync. |
 | `docs/specs/level6a_v6_core_spec.md` (Section 5.4) & `level6b_experiment_workflow_spec.md` | Static `theta_err = 0.20`, concept-counted `tau` (`t_ramp/grace/cooldown_concepts`), `std_floor = 0.05`, and greedy-only generation. | Post-L4 dynamics fix (`src/spring_cell/v6/{config,spring_moe,network}.py`, `experiments/{config,datasets,runner}.py`, `experiments/configs/*.yaml`): dual fast/slow error EMAs (`e_fast_ema` vs `e_norm_ema + delta_err` & step-0 `e_norm > e_fast_prev + delta_err`, `error_ema_init = 1.0`), unbiased total-variance cosine calibration (`3σ` outlier guard, `std_floor = 0.015`), excess-tail `relu(z_drop - 1.0)` novelty (`z_novel = 0.35`, sustained error-regime gate, 3-step `novel_streak` persistence), step-based lifecycle (`t_ramp/grace/cooldown_steps`), non-petrifying YAML stiffness kinetics, stride `chunk_bytes - 1` overlap, `generation_temperature = 0.8` (+ greedy comparison), and flushed progress logs. |
+| `docs/specs/level6d_dense_transformer_benchmark_spec.md:33` | Cites `seed=20260610` for `scale_10m_v6.yaml` / `scale_10m_transformer.yaml`. | Canonical `experiments/configs/scale_10m_v6.yaml:5` uses `seed: 20266110` (`smoke_1m_v6.yaml:5` uses `20266101`); `scale_10m_transformer.yaml:5` and `smoke_1m_transformer.yaml:5` match those exact seeds (`20266110` / `20266101`) for identical Train/Val byte streams. |

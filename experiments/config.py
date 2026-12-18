@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 EXPERIMENT_SCHEMA_VERSION: str = "6.1.0-locked"
-VALID_MODEL_KINDS: tuple[str, ...] = ("spring_v6",)
+VALID_MODEL_KINDS: tuple[str, ...] = ("spring_v6", "dense_transformer")
 VALID_PRESETS: tuple[str, ...] = ("preset_mini", "preset_1m", "preset_10m")
 VALID_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
 VALID_COMPUTE_DTYPES: tuple[str, ...] = ("auto", "bfloat16", "float32", "float64")
