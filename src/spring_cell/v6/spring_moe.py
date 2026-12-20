@@ -41,6 +41,44 @@ _COS_EMA_RHO: float = 0.20       # cosine envelope EMA rate (fast warm-up decay,
 _OUTLIER_Z_CUTOFF: float = 3.0   # 0.13% Gaussian tail guard (prevents calibration truncation ratchet)
 _EXCESS_Z_MARGIN: float = 1.0    # relu(z_drop - 1.0) -> IID N(0,1) baseline = 0.0833
 _NOVEL_PERSIST_STEPS: int = 3    # consecutive novel steps required before waking (rejects 1-2 step outlier batches)
+_LOCKED_BONUS_SIM_THRESHOLD: float = 0.25  # raw cosine familiarity floor for router_locked_bonus
+_ORTHO_BASIS_MIN_NORM: float = 1e-6
+_ORTHO_PERP_MIN_NORM: float = 1e-3
+
+
+@torch.no_grad()
+def _orthogonalize_against_locked(
+    v: torch.Tensor,
+    prototypes: torch.Tensor,
+    locked_mask: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Zero-sync 2-pass reorthogonalized MGS projection orthogonal to all LOCKED prototype keys (`float64`)."""
+    v_f64 = v.to(torch.float64)
+    v_unit, _ = l2_normalize_with_radius(v_f64, eps)
+    p_f64 = prototypes.to(torch.float64)
+    n_e = int(p_f64.shape[0])
+
+    basis: list[torch.Tensor] = []
+    for i in range(n_e):
+        q = torch.where(locked_mask[i], p_f64[i], torch.zeros_like(p_f64[i]))
+        for _ in range(2):
+            for b in basis:
+                q = q - (q * b).sum() * b
+        q_norm = torch.sqrt((q * q).sum())
+        q_unit = torch.where(q_norm > _ORTHO_BASIS_MIN_NORM, q / q_norm.clamp(min=1e-12), torch.zeros_like(q))
+        basis.append(q_unit)
+
+    v_perp = v_unit
+    for _ in range(2):
+        for q_unit in basis:
+            dot = (v_perp * q_unit).sum(dim=-1, keepdim=True)
+            v_perp = v_perp - dot * q_unit
+
+    perp_norm = torch.sqrt((v_perp * v_perp).sum(dim=-1, keepdim=True))
+    use_perp = perp_norm >= _ORTHO_PERP_MIN_NORM
+    out = torch.where(use_perp, v_perp / perp_norm.clamp(min=1e-12), v_unit)
+    return out.to(v.dtype)
 
 
 class _SpringFFNExpert:
@@ -289,7 +327,17 @@ class ContinualSpringMoE:
         # Scoped bias balancing applies strictly to plastic ACTIVE experts (LOCKED fixed at 0.0).
         b_bal_eff = torch.where(is_act, self.b_bal.to(compute_dtype), 0.0)
         neg_inf = torch.tensor(float("-inf"), device=dev, dtype=compute_dtype)
-        comp_scores = torch.where(comp_mask.view(1, 1, n_e), cos_sim + b_bal_eff.view(1, 1, n_e), neg_inf)
+        if cfg.router_locked_bonus > 0.0:
+            bonus_val = torch.tensor(cfg.router_locked_bonus, device=dev, dtype=compute_dtype)
+            locked_bonus = torch.where(
+                is_lck.view(1, 1, n_e) & (cos_sim > _LOCKED_BONUS_SIM_THRESHOLD),
+                bonus_val,
+                0.0,
+            )
+            eff_scores = cos_sim + b_bal_eff.view(1, 1, n_e) + locked_bonus
+        else:
+            eff_scores = cos_sim + b_bal_eff.view(1, 1, n_e)
+        comp_scores = torch.where(comp_mask.view(1, 1, n_e), eff_scores, neg_inf)
 
         k_sel = min(cfg.top_k_experts, n_e)
         top_vals, top_idx = torch.topk(comp_scores, k=k_sel, dim=-1, sorted=False)  # (B, C, K)
@@ -462,6 +510,8 @@ class ContinualSpringMoE:
                 & ((st_e != EXPERT_MATURING) | (self.tau[e_idx] > 0))
                 & (eff_counts[e_idx] > 0)
             )
+            if cfg.hard_lock_experts:
+                active_e = active_e & (st_e != EXPERT_LOCKED)
             gate_e = active_e.to(mdt)
             lr_e = torch.where(st_e == EXPERT_MATURING, lr_mat_t, lr_base)
 
@@ -534,7 +584,12 @@ class ContinualSpringMoE:
         )
         p_cand = self.prototypes + rate_p.unsqueeze(-1) * (eff_target - self.prototypes)
         p_cand_norm, _ = l2_normalize_with_radius(p_cand, cfg.l2_norm_eps)
-        self.prototypes = torch.where(plastic_proto.unsqueeze(-1), p_cand_norm, self.prototypes)
+        if cfg.ortho_wake_keys:
+            p_mat_ortho = _orthogonalize_against_locked(p_cand, self.prototypes, is_lck_mask, cfg.l2_norm_eps)
+            p_final = torch.where(is_mat_mask.unsqueeze(-1), p_mat_ortho, p_cand_norm)
+        else:
+            p_final = p_cand_norm
+        self.prototypes = torch.where(plastic_proto.unsqueeze(-1), p_final, self.prototypes)
         self.proto_steps = self.proto_steps + plastic_proto.to(torch.int64) * eff_counts
 
         # 5. Scoped Bias Balancing (STRICTLY plastic ACTIVE experts; frozen when 0 concepts; LOCKED & DORMANT = 0.0)
@@ -582,6 +637,12 @@ class ContinualSpringMoE:
         lock_mask = (self.states == EXPERT_ACTIVE) & (k_eff_experts >= cfg.k_locked_threshold)
         self.states = torch.where(lock_mask, torch.tensor(EXPERT_LOCKED, device=dev, dtype=torch.int8), self.states)
         self.b_bal = torch.where(self.states == EXPERT_LOCKED, 0.0, self.b_bal)
+        if cfg.ortho_wake_keys:
+            # Handle same-step lock + graduation: orthogonalize just-graduated keys against updated LOCKED set
+            p_grad_ortho = _orthogonalize_against_locked(
+                self.prototypes, self.prototypes, self.states == EXPERT_LOCKED, cfg.l2_norm_eps
+            )
+            self.prototypes = torch.where(grad_mask.unsqueeze(-1), p_grad_ortho, self.prototypes)
 
         # Check readiness BEFORE decrementing so `t_cooldown_steps = N` blocks `N` full post-graduation steps.
         cooldown_ready = self.cooldown_steps == 0
@@ -622,7 +683,13 @@ class ContinualSpringMoE:
             self.b_bal = torch.where(wake_mask, torch.zeros_like(self.b_bal), self.b_bal)
             # Snap newly woken prototypes to novel context mean with distinct per-slot symmetry breaking
             mean_c_norm, _ = l2_normalize_with_radius(mean_c_all, cfg.l2_norm_eps)
-            woken_p, _ = l2_normalize_with_radius(mean_c_norm.unsqueeze(0) + 0.20 * self._slot_jitter, cfg.l2_norm_eps)
+            raw_woken_p = mean_c_norm.unsqueeze(0) + 0.20 * self._slot_jitter
+            if cfg.ortho_wake_keys:
+                woken_p = _orthogonalize_against_locked(
+                    raw_woken_p, self.prototypes, self.states == EXPERT_LOCKED, cfg.l2_norm_eps
+                )
+            else:
+                woken_p, _ = l2_normalize_with_radius(raw_woken_p, cfg.l2_norm_eps)
             self.prototypes = torch.where(wake_mask.unsqueeze(-1), woken_p, self.prototypes)
             self.proto_steps = torch.where(wake_mask, torch.ones_like(self.proto_steps), self.proto_steps)
             woke_any = wake_mask.any()
@@ -648,12 +715,23 @@ class ContinualSpringMoE:
             self.tau[idx] = 0
             self.b_bal[idx] = 0.0
             if init_prototype is not None:
-                p_n, _ = l2_normalize_with_radius(init_prototype.to(device=self.device, dtype=self.master_dtype), self.cfg.l2_norm_eps)
+                p_src = init_prototype.to(device=self.device, dtype=self.master_dtype)
+                if self.cfg.ortho_wake_keys:
+                    p_n = _orthogonalize_against_locked(
+                        p_src, self.prototypes, self.states == EXPERT_LOCKED, self.cfg.l2_norm_eps
+                    )
+                else:
+                    p_n, _ = l2_normalize_with_radius(p_src, self.cfg.l2_norm_eps)
                 self.prototypes[idx] = p_n
                 self.proto_steps[idx] = 1
             else:
                 raw_p = torch.randn((self._d_route,), generator=generator, device=self.device, dtype=self.master_dtype)
-                p_n, _ = l2_normalize_with_radius(raw_p, self.cfg.l2_norm_eps)
+                if self.cfg.ortho_wake_keys:
+                    p_n = _orthogonalize_against_locked(
+                        raw_p, self.prototypes, self.states == EXPERT_LOCKED, self.cfg.l2_norm_eps
+                    )
+                else:
+                    p_n, _ = l2_normalize_with_radius(raw_p, self.cfg.l2_norm_eps)
                 self.prototypes[idx] = p_n
                 self.proto_steps[idx] = 0
         self.cooldown_steps = torch.tensor(self.cfg.t_cooldown_steps, device=self.device, dtype=torch.int64)
@@ -726,8 +804,14 @@ class ContinualSpringMoE:
     @torch.no_grad()
     def relax(self, eta_rel: float, gamma: float, steps: int = 1) -> None:
         self.shared_expert.relax(eta_rel, gamma, steps=steps)
-        for e in self.experts:
-            e.relax(eta_rel, gamma, steps=steps)
+        if self.cfg.hard_lock_experts:
+            st_list = self.states.detach().cpu().tolist()
+            for e_idx, e in enumerate(self.experts):
+                if st_list[e_idx] != EXPERT_LOCKED:
+                    e.relax(eta_rel, gamma, steps=steps)
+        else:
+            for e in self.experts:
+                e.relax(eta_rel, gamma, steps=steps)
 
     def state_summary(self) -> dict[str, object]:
         """Cold-path capacity report helper."""

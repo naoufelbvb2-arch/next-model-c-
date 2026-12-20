@@ -577,7 +577,7 @@ class SpringV6Network:
 
     @torch.no_grad()
     def _backbone_plasticity_scale(self) -> torch.Tensor | None:
-        """Zero-sync Adaptive Backbone Plasticity Shield for shared backbone (Levels 6A & 7B)."""
+        """Zero-sync Adaptive Backbone Plasticity Shield for shared backbone (Levels 6A, 7B & 7C)."""
         cfg = self._config
         use_v7b_shield = (cfg.backbone_eta_mult < 1.0) or (cfg.backbone_k_shield_power > 0.0)
         if not cfg.protect_backbone and not use_v7b_shield:
@@ -588,13 +588,13 @@ class SpringV6Network:
         k_bar = k_sum / float(cfg.depth + 2)
         omk = torch.clamp(1.0 - k_bar, min=0.05, max=1.0)
         if not use_v7b_shield:
-            return omk
+            return torch.clamp(omk, min=cfg.backbone_floor_mult, max=1.0)
         scale = omk if cfg.protect_backbone else torch.ones_like(omk)
         if cfg.backbone_k_shield_power > 0.0:
             scale = scale * omk.pow(cfg.backbone_k_shield_power)
         if cfg.backbone_eta_mult < 1.0:
             scale = scale * cfg.backbone_eta_mult
-        return torch.clamp(scale, min=0.01, max=1.0)
+        return torch.clamp(scale, min=cfg.backbone_floor_mult, max=1.0)
 
     @torch.no_grad()
     def train_chunk(

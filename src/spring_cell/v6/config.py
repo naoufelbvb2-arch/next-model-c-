@@ -134,6 +134,12 @@ class SpringV6Config:
     backbone_eta_mult: float = 1.0
     backbone_k_shield_power: float = 0.0
 
+    # Level 7C Opt-In Hard-Lock, Orthogonal Wake Keys, Locked Priority & Backbone Floor (v7.1.0 bitwise identical)
+    hard_lock_experts: bool = False
+    ortho_wake_keys: bool = False
+    router_locked_bonus: float = 0.0
+    backbone_floor_mult: float = 0.01
+
     # Continual Sparse Spring-MoE Routing & Lifecycle
     beta_ctx: float = 0.12
     eta_proto: float = 0.08
@@ -223,6 +229,13 @@ class SpringV6Config:
             raise TypeError(f"hourglass_v2 must be a bool, got {type(self.hourglass_v2).__name__}.")
         _check_float("backbone_eta_mult", self.backbone_eta_mult, min_excl=0.0, max_incl=1.0)
         _check_float("backbone_k_shield_power", self.backbone_k_shield_power, min_incl=0.0, max_incl=8.0)
+
+        if not isinstance(self.hard_lock_experts, bool):
+            raise TypeError(f"hard_lock_experts must be a bool, got {type(self.hard_lock_experts).__name__}.")
+        if not isinstance(self.ortho_wake_keys, bool):
+            raise TypeError(f"ortho_wake_keys must be a bool, got {type(self.ortho_wake_keys).__name__}.")
+        _check_float("router_locked_bonus", self.router_locked_bonus, min_incl=0.0, max_incl=0.5)
+        _check_float("backbone_floor_mult", self.backbone_floor_mult, min_excl=0.0, max_incl=1.0)
 
         _check_float("beta_ctx", self.beta_ctx, min_excl=0.0, max_incl=1.0)
         _check_float("eta_proto", self.eta_proto, min_excl=0.0, max_incl=1.0)
