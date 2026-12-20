@@ -21,6 +21,7 @@ from spring_cell.v6 import (
     is_triton_available,
     l2_normalize_with_radius,
     triton_adaptive_spring_update,
+    triton_adaptive_spring_vector_update,
     triton_implicit_euler_spring_update,
     triton_surprise_patcher_fwd,
 )
@@ -855,6 +856,84 @@ def _check_triton_parity_for_dtype(
             if float((cur_t.float() - prev_t.float()).abs().max().item()) != 0.0:
                 raise RuntimeError(f"triton_adaptive_spring_update gate=0 violated bitwise freeze on {nm}.")
 
+    # 3E. Kernel #3E (Level 7B): Adaptive SpringVector Update (`k_cap` & `k_cap=None` + `gate=0`)
+    vec_b_off = net_ad_off.blocks[0].moe.shared_expert.b1
+    vec_b_on = net_ad_on.blocks[0].moe.shared_expert.b1
+    vec_g_off = net_ad_off.blocks[0].norm_gd.gain
+    vec_g_on = net_ad_on.blocks[0].norm_gd.gain
+    kb_init = torch.rand(vec_b_off.kb.shape, generator=gen, device=dev, dtype=torch.float32) * 0.5
+    vec_b_off.kb.copy_(kb_init)
+    vec_b_on.kb.copy_(kb_init)
+    k_cap_vec = torch.rand(vec_b_off.kb.shape, generator=gen, device=dev, dtype=torch.float32) * 0.7
+    gv_1 = torch.randn(vec_b_off.b.shape, generator=gen, device=dev, dtype=torch.float32) * 0.25
+    gv_2 = torch.randn(vec_b_off.b.shape, generator=gen, device=dev, dtype=torch.float32) * 0.25
+    gg_1 = torch.randn(vec_g_off.b.shape, generator=gen, device=dev, dtype=torch.float32) * 0.25
+    gg_2 = torch.randn(vec_g_off.b.shape, generator=gen, device=dev, dtype=torch.float32) * 0.25
+    for gv_step, gg_step in ((gv_1, gg_1), (gv_2, gg_2)):
+        vec_b_off.spring_update(
+            gv_step, 0.04, e_ema, cfg_ad_off, alpha_k_scale=0.5, k_cap=k_cap_vec,
+            plasticity_scale=plast_ad, update_gate=gate_one,
+        )
+        vec_g_off.spring_update(
+            gg_step, 0.04, e_ema, cfg_ad_off, alpha_k_scale=0.5, k_cap=None,
+            plasticity_scale=plast_ad, update_gate=gate_one,
+        )
+        if _triton_mode == "on":
+            assert vec_b_on._adapt_v is not None and vec_b_on._adapt_m is not None and vec_b_on._adapt_s is not None
+            assert vec_g_on._adapt_v is not None and vec_g_on._adapt_m is not None and vec_g_on._adapt_s is not None
+            triton_adaptive_spring_vector_update(
+                vec_b_on.b, vec_b_on.b0, vec_b_on.kb, vec_b_on._adapt_v, vec_b_on._adapt_m, vec_b_on._adapt_s,
+                gv_step, 0.04, e_ema, cfg_ad_on, alpha_k_scale=0.5, k_cap=k_cap_vec,
+                plasticity_scale=plast_ad, update_gate=gate_one,
+            )
+            triton_adaptive_spring_vector_update(
+                vec_g_on.b, vec_g_on.b0, vec_g_on.kb, vec_g_on._adapt_v, vec_g_on._adapt_m, vec_g_on._adapt_s,
+                gg_step, 0.04, e_ema, cfg_ad_on, alpha_k_scale=0.5, k_cap=None,
+                plasticity_scale=plast_ad, update_gate=gate_one,
+            )
+        else:
+            vec_b_on.spring_update(
+                gv_step, 0.04, e_ema, cfg_ad_on, alpha_k_scale=0.5, k_cap=k_cap_vec,
+                plasticity_scale=plast_ad, update_gate=gate_one,
+            )
+            vec_g_on.spring_update(
+                gg_step, 0.04, e_ema, cfg_ad_on, alpha_k_scale=0.5, k_cap=None,
+                plasticity_scale=plast_ad, update_gate=gate_one,
+            )
+    for tag_v, v_off, v_on in (("adapt_vec_kcap", vec_b_off, vec_b_on), ("adapt_vec_nocap", vec_g_off, vec_g_on)):
+        assert v_off._adapt_v is not None and v_on._adapt_v is not None
+        assert v_off._adapt_m is not None and v_on._adapt_m is not None
+        assert v_off._adapt_s is not None and v_on._adapt_s is not None
+        for nm, a_t, b_t in (
+            (f"{tag_v}.b", v_off.b, v_on.b),
+            (f"{tag_v}.b0", v_off.b0, v_on.b0),
+            (f"{tag_v}.kb", v_off.kb, v_on.kb),
+            (f"{tag_v}.v", v_off._adapt_v, v_on._adapt_v),
+            (f"{tag_v}.m", v_off._adapt_m, v_on._adapt_m),
+            (f"{tag_v}.s", v_off._adapt_s, v_on._adapt_s),
+        ):
+            _record(a_t, b_t, nm)
+
+    if _triton_mode == "on":
+        assert vec_b_on._adapt_v is not None and vec_b_on._adapt_m is not None and vec_b_on._adapt_s is not None
+        vsnap = (
+            vec_b_on.b.clone(), vec_b_on.b0.clone(), vec_b_on.kb.clone(),
+            vec_b_on._adapt_v.clone(), vec_b_on._adapt_m.clone(), vec_b_on._adapt_s.clone(),
+        )
+        gate_zero_v = torch.tensor(0.0, device=dev, dtype=torch.float32)
+        triton_adaptive_spring_vector_update(
+            vec_b_on.b, vec_b_on.b0, vec_b_on.kb, vec_b_on._adapt_v, vec_b_on._adapt_m, vec_b_on._adapt_s,
+            gv_2, 0.04, e_ema, cfg_ad_on, k_cap=k_cap_vec, update_gate=gate_zero_v,
+        )
+        for nm, prev_t, cur_t in zip(
+            ("b", "b0", "kb", "v", "m", "s"),
+            vsnap,
+            (vec_b_on.b, vec_b_on.b0, vec_b_on.kb, vec_b_on._adapt_v, vec_b_on._adapt_m, vec_b_on._adapt_s),
+            strict=True,
+        ):
+            if float((cur_t.float() - prev_t.float()).abs().max().item()) != 0.0:
+                raise RuntimeError(f"triton_adaptive_spring_vector_update gate=0 violated bitwise freeze on {nm}.")
+
     # 4. Full End-to-End `train_chunk` Parity (2 consecutive chunks on fresh identically seeded networks)
     net_off2 = SpringV6Network(cfg_off, seed=20266203)
     net_on2 = SpringV6Network(cfg_on, seed=20266203)
@@ -872,6 +951,31 @@ def _check_triton_parity_for_dtype(
     _record(net_off2.decoder.W_out.W, net_on2.decoder.W_out.W, "train_chunk_2.W_out")
     _record(net_off2.blocks[0].gd.W_q.W, net_on2.blocks[0].gd.W_q.W, "train_chunk_2.gd.W_q")
     _record(net_off2.blocks[0].moe.shared_expert.W1.W, net_on2.blocks[0].moe.shared_expert.W1.W, "train_chunk_2.moe.shared.W1")
+
+    # 5. Level 7B End-to-End Parity (`hourglass_v2=True`, `factored_rms_mom`, adaptive backbone shield)
+    cfg_v7b_off = SpringV6Config.preset_mini(
+        device=device, compute_dtype=dt_str, spring_optimizer="factored_rms_mom",
+        hourglass_v2=True, backbone_eta_mult=0.45, backbone_k_shield_power=1.5, use_triton="off",
+    )
+    cfg_v7b_on = SpringV6Config.preset_mini(
+        device=device, compute_dtype=dt_str, spring_optimizer="factored_rms_mom",
+        hourglass_v2=True, backbone_eta_mult=0.45, backbone_k_shield_power=1.5, use_triton=_triton_mode,
+    )
+    net_v7b_off = SpringV6Network(cfg_v7b_off, seed=20267101)
+    net_v7b_on = SpringV6Network(cfg_v7b_on, seed=20267101)
+    r_v7b_off = net_v7b_off.train_chunk(tokens)
+    r_v7b_on = net_v7b_on.train_chunk(tokens)
+    _record(r_v7b_off.ce_loss, r_v7b_on.ce_loss, "v7b_chunk1.ce_loss")
+    assert net_v7b_off.decoder.v2_W_proj is not None and net_v7b_on.decoder.v2_W_proj is not None
+    _record(net_v7b_off.decoder.W_out.W, net_v7b_on.decoder.W_out.W, "v7b_chunk1.W_out")
+    _record(net_v7b_off.decoder.v2_W_proj.W, net_v7b_on.decoder.v2_W_proj.W, "v7b_chunk1.v2_W_proj")
+    _record(net_v7b_off.decoder.b_u.b, net_v7b_on.decoder.b_u.b, "v7b_chunk1.b_u")
+    _record(net_v7b_off.blocks[0].gd.W_q.W, net_v7b_on.blocks[0].gd.W_q.W, "v7b_chunk1.gd.W_q")
+    _record(
+        net_v7b_off.blocks[0].moe.shared_expert.W1.W,
+        net_v7b_on.blocks[0].moe.shared_expert.W1.W,
+        "v7b_chunk1.moe.shared.W1",
+    )
 
     return {
         "max_diff": worst_diff,
@@ -913,8 +1017,10 @@ def run_triton_parity_and_speed_gate(device: str = "cuda", compute_dtype: str = 
     g_bench.manual_seed(20266209)
     bench_batch = torch.randint(BYTE_OFFSET + 32, BYTE_OFFSET + 123, (b_bench, t_bench), generator=g_bench, device=dev, dtype=torch.long)
 
-    def _bench_mode(mode: str) -> float:
-        cfg_b = SpringV6Config.preset_1m(device=device, compute_dtype=resolved_dt, use_triton=mode)
+    def _bench_mode(mode: str, spring_optimizer: str = "sgd") -> float:
+        cfg_b = SpringV6Config.preset_1m(
+            device=device, compute_dtype=resolved_dt, use_triton=mode, spring_optimizer=spring_optimizer
+        )
         net_b = SpringV6Network(cfg_b, seed=20266210)
         net_b.reset_state(batch_size=b_bench)
         for _ in range(3):
@@ -934,6 +1040,11 @@ def run_triton_parity_and_speed_gate(device: str = "cuda", compute_dtype: str = 
     speedup_x = pytorch_ms / max(triton_ms, 1e-9)
     triton_bps = float(b_bench * (t_bench - 1)) / max(triton_ms / 1000.0, 1e-9)
 
+    adapt_pytorch_ms = _bench_mode("off", spring_optimizer="factored_rms_mom")
+    adapt_triton_ms = _bench_mode("on", spring_optimizer="factored_rms_mom")
+    adapt_speedup_x = adapt_pytorch_ms / max(adapt_triton_ms, 1e-9)
+    adapt_triton_bps = float(b_bench * (t_bench - 1)) / max(adapt_triton_ms / 1000.0, 1e-9)
+
     return {
         "ran": True,
         "parity_passed": True,
@@ -948,4 +1059,8 @@ def run_triton_parity_and_speed_gate(device: str = "cuda", compute_dtype: str = 
         "triton_ms_per_step": float(triton_ms),
         "speedup_x": float(speedup_x),
         "triton_bytes_per_sec": float(triton_bps),
+        "adapt_pytorch_ms_per_step": float(adapt_pytorch_ms),
+        "adapt_triton_ms_per_step": float(adapt_triton_ms),
+        "adapt_speedup_x": float(adapt_speedup_x),
+        "adapt_triton_bytes_per_sec": float(adapt_triton_bps),
     }

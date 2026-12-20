@@ -999,6 +999,32 @@ class FastByteDecoder:
         self.master_dtype: torch.dtype = master_dtype
 
         self.backbone: _CausalByteBackbone = _CausalByteBackbone(cfg, generator, device, master_dtype)
+        # Opt-in Level 7B Hourglass v2: single local gated residual MLP block in FastByteDecoder
+        self.v2_W_c_in: SpringMatrix | None = None
+        self.v2_norm: RMSNorm | None = None
+        self.v2_W_val: SpringMatrix | None = None
+        self.v2_b_val: SpringVector | None = None
+        self.v2_W_gate: SpringMatrix | None = None
+        self.v2_b_gate: SpringVector | None = None
+        self.v2_W_proj: SpringMatrix | None = None
+        self.v2_b_proj: SpringVector | None = None
+        if cfg.hourglass_v2:
+            d_dec_mlp = 2 * cfg.d_byte
+            self.v2_W_c_in = SpringMatrix(cfg.d_byte, cfg.d_model, device, master_dtype, generator=generator)
+            self.v2_norm = RMSNorm(cfg.d_byte, cfg.rmsnorm_eps, device, master_dtype)
+            self.v2_W_val = SpringMatrix(d_dec_mlp, cfg.d_byte, device, master_dtype, generator=generator)
+            self.v2_b_val = SpringVector(d_dec_mlp, device, master_dtype, init_val=0.0)
+            self.v2_W_gate = SpringMatrix(d_dec_mlp, cfg.d_byte, device, master_dtype, generator=generator)
+            self.v2_b_gate = SpringVector(d_dec_mlp, device, master_dtype, init_val=0.0)
+            self.v2_W_proj = SpringMatrix(
+                cfg.d_byte,
+                d_dec_mlp,
+                device,
+                master_dtype,
+                generator=generator,
+                init_std=1.0 / math.sqrt(float(d_dec_mlp)),
+            )
+            self.v2_b_proj = SpringVector(cfg.d_byte, device, master_dtype, init_val=0.0)
         self.W_x: SpringMatrix = SpringMatrix(cfg.d_vocab_head, cfg.d_byte, device, master_dtype, generator=generator)
         self.W_c: SpringMatrix = SpringMatrix(cfg.d_vocab_head, cfg.d_model, device, master_dtype, generator=generator)
         self.b_u: SpringVector = SpringVector(cfg.d_vocab_head, device, master_dtype, init_val=0.0)
@@ -1011,7 +1037,7 @@ class FastByteDecoder:
 
     @property
     def num_params(self) -> int:
-        return (
+        total = (
             self.backbone.num_params
             + self.W_x.num_params
             + self.W_c.num_params
@@ -1019,6 +1045,28 @@ class FastByteDecoder:
             + self.norm_u.num_params
             + self.W_out.num_params
         )
+        if self.cfg.hourglass_v2:
+            assert (
+                self.v2_W_c_in is not None
+                and self.v2_norm is not None
+                and self.v2_W_val is not None
+                and self.v2_b_val is not None
+                and self.v2_W_gate is not None
+                and self.v2_b_gate is not None
+                and self.v2_W_proj is not None
+                and self.v2_b_proj is not None
+            )
+            total += (
+                self.v2_W_c_in.num_params
+                + self.v2_norm.num_params
+                + self.v2_W_val.num_params
+                + self.v2_b_val.num_params
+                + self.v2_W_gate.num_params
+                + self.v2_b_gate.num_params
+                + self.v2_W_proj.num_params
+                + self.v2_b_proj.num_params
+            )
+        return total
 
     @torch.no_grad()
     def reset_state(self, batch_size: int, compute_dtype: torch.dtype) -> None:
@@ -1034,7 +1082,40 @@ class FastByteDecoder:
         mutate_state: bool = True,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Fuse `h_t^dec` and top-down `c_dec` via `u_t^dec = W_x h_t^dec + W_c c_dec + b_u` -> Softmax(260) logits."""
-        h_dec, bb_cache = self.backbone.forward(byte_ids, pad_mask, compute_dtype, mutate_state=mutate_state)
+        h_bb, bb_cache = self.backbone.forward(byte_ids, pad_mask, compute_dtype, mutate_state=mutate_state)
+        v2_cache: dict[str, torch.Tensor] = {}
+        if self.cfg.hourglass_v2:
+            assert (
+                self.v2_W_c_in is not None
+                and self.v2_norm is not None
+                and self.v2_W_val is not None
+                and self.v2_b_val is not None
+                and self.v2_W_gate is not None
+                and self.v2_b_gate is not None
+                and self.v2_W_proj is not None
+                and self.v2_b_proj is not None
+            )
+            c_in = torch.matmul(c_dec, self.v2_W_c_in.weight(compute_dtype).T)
+            h_fused = torch.where(pad_mask.unsqueeze(-1), 0.0, h_bb + c_in)
+            h_n, r_v2 = self.v2_norm.forward(h_fused)
+            v_lin = torch.matmul(h_n, self.v2_W_val.weight(compute_dtype).T) + self.v2_b_val.value(compute_dtype)
+            g_lin = torch.matmul(h_n, self.v2_W_gate.weight(compute_dtype).T) + self.v2_b_gate.value(compute_dtype)
+            g_act, g_deriv = silu_forward_and_deriv(g_lin)
+            mlp_hid = g_act * v_lin
+            mlp_out = torch.matmul(mlp_hid, self.v2_W_proj.weight(compute_dtype).T) + self.v2_b_proj.value(compute_dtype)
+            h_dec = torch.where(pad_mask.unsqueeze(-1), 0.0, h_fused + mlp_out)
+            v2_cache = {
+                "v2_h_fused": h_fused,
+                "v2_h_n": h_n,
+                "v2_r": r_v2,
+                "v2_v_lin": v_lin,
+                "v2_g_act": g_act,
+                "v2_g_deriv": g_deriv,
+                "v2_mlp_hid": mlp_hid,
+            }
+        else:
+            h_dec = h_bb
+
         wx = self.W_x.weight(compute_dtype)
         wc = self.W_c.weight(compute_dtype)
         bu = self.b_u.value(compute_dtype)
@@ -1062,6 +1143,7 @@ class FastByteDecoder:
             "bb_h_seq": bb_cache["h_seq"],
             "bb_r_norm": bb_cache["r_norm"],
         }
+        cache.update(v2_cache)
         return logits, cache
 
     @torch.no_grad()
@@ -1126,6 +1208,94 @@ class FastByteDecoder:
         self.W_c.spring_update(grad_W_c, act_c, lr, e_norm_ema, cfg, alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=has_active)
         self.b_u.spring_update(grad_b_u, lr, e_norm_ema, cfg, alpha_k_scale=alpha_k_scale, k_cap=k_wx, plasticity_scale=plasticity_scale, update_gate=has_active)
 
+        grad_h_bb = grad_h_dec
+        if cfg.hourglass_v2:
+            assert (
+                self.v2_W_c_in is not None
+                and self.v2_norm is not None
+                and self.v2_W_val is not None
+                and self.v2_b_val is not None
+                and self.v2_W_gate is not None
+                and self.v2_b_gate is not None
+                and self.v2_W_proj is not None
+                and self.v2_b_proj is not None
+            )
+            d_dec_mlp = 2 * cfg.d_byte
+            h_fused = cache["v2_h_fused"]
+            h_n = cache["v2_h_n"]
+            r_v2 = cache["v2_r"]
+            v_lin = cache["v2_v_lin"]
+            g_act = cache["v2_g_act"]
+            g_deriv = cache["v2_g_deriv"]
+            mlp_hid = cache["v2_mlp_hid"]
+
+            grad_h_out = torch.where(target_active.unsqueeze(-1), grad_h_dec, 0.0)
+            gp_flat = clip_token_norm(grad_h_out.reshape(-1, cfg.d_byte), cfg.token_grad_clip)
+            mh_flat = mlp_hid.reshape(-1, d_dec_mlp)
+            grad_v2_W_proj = torch.matmul(gp_flat.T, mh_flat)
+            grad_v2_b_proj = gp_flat.sum(dim=0)
+            grad_mlp_hid = torch.matmul(gp_flat, self.v2_W_proj.weight(dt)).reshape(b_size, seq_len, d_dec_mlp)
+
+            grad_v_lin = clip_token_norm((grad_mlp_hid * g_act).reshape(-1, d_dec_mlp), cfg.token_grad_clip)
+            grad_g_lin = clip_token_norm(
+                (grad_mlp_hid * v_lin * g_deriv).reshape(-1, d_dec_mlp), cfg.token_grad_clip
+            )
+            hn_flat = h_n.reshape(-1, cfg.d_byte)
+            grad_v2_W_val = torch.matmul(grad_v_lin.T, hn_flat)
+            grad_v2_b_val = grad_v_lin.sum(dim=0)
+            grad_v2_W_gate = torch.matmul(grad_g_lin.T, hn_flat)
+            grad_v2_b_gate = grad_g_lin.sum(dim=0)
+            grad_h_n = (
+                torch.matmul(grad_v_lin, self.v2_W_val.weight(dt))
+                + torch.matmul(grad_g_lin, self.v2_W_gate.weight(dt))
+            ).reshape(b_size, seq_len, cfg.d_byte)
+
+            grad_h_branch, grad_v2_norm_g = self.v2_norm.backward_local(
+                h_fused, r_v2, grad_h_n, valid_mask=target_active
+            )
+            grad_h_fused = torch.where(target_active.unsqueeze(-1), grad_h_out + grad_h_branch, 0.0)
+            gf_flat = clip_token_norm(grad_h_fused.reshape(-1, cfg.d_byte), cfg.token_grad_clip)
+            grad_v2_W_c_in = torch.matmul(gf_flat.T, c_flat)
+            grad_c_in = torch.matmul(gf_flat, self.v2_W_c_in.weight(dt)).reshape(b_size, seq_len, cfg.d_model)
+            grad_c_dec = torch.where(target_active.unsqueeze(-1), grad_c_dec + grad_c_in, 0.0)
+            grad_h_bb = grad_h_fused
+
+            act_mlp_hid = (mh_flat.abs() * ta_flat).sum(dim=0) / act_cnt
+            act_h_n = (hn_flat.abs() * ta_flat).sum(dim=0) / act_cnt
+
+            k_wp = self.v2_W_proj.spring_update(
+                grad_v2_W_proj, act_mlp_hid, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=has_active,
+            )
+            self.v2_b_proj.spring_update(
+                grad_v2_b_proj, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, k_cap=k_wp, plasticity_scale=plasticity_scale, update_gate=has_active,
+            )
+            k_wv = self.v2_W_val.spring_update(
+                grad_v2_W_val, act_h_n, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=has_active,
+            )
+            self.v2_b_val.spring_update(
+                grad_v2_b_val, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, k_cap=k_wv, plasticity_scale=plasticity_scale, update_gate=has_active,
+            )
+            k_wg = self.v2_W_gate.spring_update(
+                grad_v2_W_gate, act_h_n, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=has_active,
+            )
+            self.v2_b_gate.spring_update(
+                grad_v2_b_gate, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, k_cap=k_wg, plasticity_scale=plasticity_scale, update_gate=has_active,
+            )
+            self.v2_norm.spring_update(
+                grad_v2_norm_g, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=has_active,
+            )
+            self.v2_W_c_in.spring_update(
+                grad_v2_W_c_in, act_c, lr, e_norm_ema, cfg,
+                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=has_active,
+            )
+
         bb_cache = {
             "byte_ids": cache["bb_byte_ids"],
             "valid_mask": cache["bb_valid_mask"],
@@ -1138,29 +1308,67 @@ class FastByteDecoder:
             "r_norm": cache["bb_r_norm"],
         }
         self.backbone.backward_and_update(
-            grad_h_dec, bb_cache, lr, e_norm_ema, alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=has_active
+            grad_h_bb, bb_cache, lr, e_norm_ema, alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=has_active
         )
         return grad_c_dec
 
     @torch.no_grad()
     def effective_stiffness(self) -> torch.Tensor:
-        return (
+        k_sum = (
             self.backbone.effective_stiffness()
             + self.W_x.effective_stiffness()
             + self.W_c.effective_stiffness()
             + self.W_out.effective_stiffness()
-        ) * 0.25
+        )
+        if self.cfg.hourglass_v2:
+            assert (
+                self.v2_W_c_in is not None
+                and self.v2_W_val is not None
+                and self.v2_W_gate is not None
+                and self.v2_W_proj is not None
+            )
+            k_sum = (
+                k_sum
+                + self.v2_W_c_in.effective_stiffness()
+                + self.v2_W_val.effective_stiffness()
+                + self.v2_W_gate.effective_stiffness()
+                + self.v2_W_proj.effective_stiffness()
+            )
+            return k_sum * 0.125
+        return k_sum * 0.25
 
     @torch.no_grad()
     def relax(self, eta_rel: float, gamma: float, steps: int = 1) -> None:
         self.backbone.relax(eta_rel, gamma, steps=steps)
+        if self.cfg.hourglass_v2:
+            assert (
+                self.v2_W_c_in is not None
+                and self.v2_norm is not None
+                and self.v2_W_val is not None
+                and self.v2_b_val is not None
+                and self.v2_W_gate is not None
+                and self.v2_b_gate is not None
+                and self.v2_W_proj is not None
+                and self.v2_b_proj is not None
+            )
+            for obj in (
+                self.v2_W_c_in,
+                self.v2_norm,
+                self.v2_W_val,
+                self.v2_b_val,
+                self.v2_W_gate,
+                self.v2_b_gate,
+                self.v2_W_proj,
+                self.v2_b_proj,
+            ):
+                obj.relax(eta_rel, gamma, steps=steps)
         for m in (self.W_x, self.W_c, self.W_out):
             m.relax(eta_rel, gamma, steps=steps)
         self.b_u.relax(eta_rel, gamma, steps=steps)
         self.norm_u.relax(eta_rel, gamma, steps=steps)
 
     def memory_bytes(self) -> int:
-        return (
+        total = (
             self.backbone.memory_bytes()
             + self.W_x.memory_bytes()
             + self.W_c.memory_bytes()
@@ -1168,9 +1376,50 @@ class FastByteDecoder:
             + self.norm_u.memory_bytes()
             + self.W_out.memory_bytes()
         )
+        if self.cfg.hourglass_v2:
+            assert (
+                self.v2_W_c_in is not None
+                and self.v2_norm is not None
+                and self.v2_W_val is not None
+                and self.v2_b_val is not None
+                and self.v2_W_gate is not None
+                and self.v2_b_gate is not None
+                and self.v2_W_proj is not None
+                and self.v2_b_proj is not None
+            )
+            total += (
+                self.v2_W_c_in.memory_bytes()
+                + self.v2_norm.memory_bytes()
+                + self.v2_W_val.memory_bytes()
+                + self.v2_b_val.memory_bytes()
+                + self.v2_W_gate.memory_bytes()
+                + self.v2_b_gate.memory_bytes()
+                + self.v2_W_proj.memory_bytes()
+                + self.v2_b_proj.memory_bytes()
+            )
+        return total
 
     def state_dict_arrays(self, prefix: str) -> dict[str, torch.Tensor]:
         out = self.backbone.state_dict_arrays(f"{prefix}bb_")
+        if self.cfg.hourglass_v2:
+            assert (
+                self.v2_W_c_in is not None
+                and self.v2_norm is not None
+                and self.v2_W_val is not None
+                and self.v2_b_val is not None
+                and self.v2_W_gate is not None
+                and self.v2_b_gate is not None
+                and self.v2_W_proj is not None
+                and self.v2_b_proj is not None
+            )
+            out.update(self.v2_W_c_in.state_dict_arrays(f"{prefix}v2_wcin_"))
+            out.update(self.v2_norm.state_dict_arrays(f"{prefix}v2_norm_"))
+            out.update(self.v2_W_val.state_dict_arrays(f"{prefix}v2_wval_"))
+            out.update(self.v2_b_val.state_dict_arrays(f"{prefix}v2_bval_"))
+            out.update(self.v2_W_gate.state_dict_arrays(f"{prefix}v2_wgate_"))
+            out.update(self.v2_b_gate.state_dict_arrays(f"{prefix}v2_bgate_"))
+            out.update(self.v2_W_proj.state_dict_arrays(f"{prefix}v2_wproj_"))
+            out.update(self.v2_b_proj.state_dict_arrays(f"{prefix}v2_bproj_"))
         out.update(self.W_x.state_dict_arrays(f"{prefix}wx_"))
         out.update(self.W_c.state_dict_arrays(f"{prefix}wc_"))
         out.update(self.b_u.state_dict_arrays(f"{prefix}bu_"))
@@ -1181,6 +1430,25 @@ class FastByteDecoder:
     @torch.no_grad()
     def load_state_arrays(self, arrays: dict[str, torch.Tensor], prefix: str) -> None:
         self.backbone.load_state_arrays(arrays, f"{prefix}bb_")
+        if self.cfg.hourglass_v2:
+            assert (
+                self.v2_W_c_in is not None
+                and self.v2_norm is not None
+                and self.v2_W_val is not None
+                and self.v2_b_val is not None
+                and self.v2_W_gate is not None
+                and self.v2_b_gate is not None
+                and self.v2_W_proj is not None
+                and self.v2_b_proj is not None
+            )
+            self.v2_W_c_in.load_state_arrays(arrays, f"{prefix}v2_wcin_")
+            self.v2_norm.load_state_arrays(arrays, f"{prefix}v2_norm_")
+            self.v2_W_val.load_state_arrays(arrays, f"{prefix}v2_wval_")
+            self.v2_b_val.load_state_arrays(arrays, f"{prefix}v2_bval_")
+            self.v2_W_gate.load_state_arrays(arrays, f"{prefix}v2_wgate_")
+            self.v2_b_gate.load_state_arrays(arrays, f"{prefix}v2_bgate_")
+            self.v2_W_proj.load_state_arrays(arrays, f"{prefix}v2_wproj_")
+            self.v2_b_proj.load_state_arrays(arrays, f"{prefix}v2_bproj_")
         self.W_x.load_state_arrays(arrays, f"{prefix}wx_")
         self.W_c.load_state_arrays(arrays, f"{prefix}wc_")
         self.b_u.load_state_arrays(arrays, f"{prefix}bu_")

@@ -6,12 +6,16 @@ Contains:
   3. `triton_sliding_context_ema` (non-oracle sliding context EMA scan).
   4. `triton_surprise_patcher_fwd` (exact causal `float64` entropy-boundary scan + segment mean reduction).
   5. `triton_implicit_euler_spring_update` (fused row-wise Implicit Euler + quartic shield + stiffness update).
+  6. `triton_adaptive_spring_update` (Level 7A fused row-wise factored-RMS + stiffness-damped momentum update).
+  7. `triton_adaptive_spring_vector_update` (Level 7B single-launch 1D adaptive RMS + momentum `SpringVector` update).
 
 All `triton` imports are guarded so CPU-only environments import cleanly with zero warnings.
 Strictly obeys the Dual AST Guard: zero Autograd and zero blocking host syncs (`.item()/.cpu()/.numpy()`).
 """
 
 from __future__ import annotations
+
+import math
 
 import torch
 
@@ -851,6 +855,113 @@ if _TRITON_AVAILABLE:  # pragma: no cover - compiled and executed on CUDA + Trit
         tl.store(u_row_ptr + w_col, u_next, mask=n_mask)
         tl.store(m_row_ptr + m_col, m_store, mask=n_mask)
 
+    @triton.jit
+    def _adaptive_spring_vector_update_kernel(
+        b_ptr,
+        b0_ptr,
+        kb_ptr,
+        v_ptr,
+        m_ptr,
+        s_ptr,
+        grad_ptr,
+        lr_ptr,
+        eta_drive_ptr,
+        g_err_ptr,
+        gate_ptr,
+        k_cap_ptr,
+        dim,
+        stride_gate,
+        stride_kcap,
+        matrix_grad_clip,
+        gamma,
+        beta,
+        shield_power,
+        inv_2_sigma_a2,
+        ak,
+        spring_beta1,
+        spring_beta2,
+        log_beta1,
+        log_beta2,
+        spring_rms_eps,
+        spring_rms_clip,
+        spring_momentum_k_damp,
+        spring_eta_adapt_scale,
+        BLOCK_N: tl.constexpr,
+        HAS_BETA1: tl.constexpr,
+        HAS_K_CAP: tl.constexpr,
+        SHIELD_IS_4: tl.constexpr,
+    ):
+        offs_n = tl.arange(0, BLOCK_N)
+        n_mask = offs_n < dim
+        gate_v = tl.load(gate_ptr + offs_n * stride_gate, mask=n_mask, other=0.0).to(tl.float32)
+        act_mask = (gate_v > 0.0) & n_mask
+
+        b_prev = tl.load(b_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+        b0_prev = tl.load(b0_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+        kb_prev = tl.load(kb_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+        v_prev = tl.load(v_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+        m_prev = tl.load(m_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+        s_prev = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+        g_raw = tl.load(grad_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+
+        lr = tl.load(lr_ptr).to(tl.float32)
+        eta_drive = tl.load(eta_drive_ptr).to(tl.float32)
+        g_err = tl.load(g_err_ptr).to(tl.float32)
+
+        s_next = tl.where(act_mask, s_prev + gate_v, s_prev)
+        v_alpha = (1.0 - spring_beta2) * gate_v
+        v_next = tl.where(act_mask, (1.0 - v_alpha) * v_prev + v_alpha * (g_raw * g_raw + 1e-30), v_prev)
+        b2_v = tl.maximum(1.0 - tl.exp(log_beta2 * tl.maximum(s_next, 1.0)), 1e-12)
+        v_hat = v_next / b2_v
+
+        u = tl.where(act_mask, g_raw / (tl.sqrt(tl.maximum(v_hat, 0.0)) + spring_rms_eps), 0.0)
+        act_cnt = tl.maximum(tl.sum(tl.where(act_mask, 1.0, 0.0), axis=0), 1.0)
+        rms_u = tl.sqrt(tl.sum(tl.where(act_mask, u * u, 0.0), axis=0) / act_cnt)
+        u_tilde = u / tl.maximum(rms_u / spring_rms_clip, 1.0)
+
+        kb_curr = tl.maximum(tl.minimum(kb_prev, 1.0), 0.0)
+        b1_eff = spring_beta1 * (1.0 - spring_momentum_k_damp * kb_curr)
+        m_cand = (1.0 - gate_v) * m_prev + gate_v * (b1_eff * m_prev + (1.0 - spring_beta1) * u_tilde)
+        m_next = tl.where(act_mask, m_cand, m_prev)
+
+        if HAS_BETA1:
+            b1_corr = tl.maximum(1.0 - tl.exp(log_beta1 * tl.maximum(s_next, 1.0)), 1e-12)
+        else:
+            b1_corr = 1.0
+        delta_adapt = tl.maximum(tl.minimum(m_next / b1_corr, matrix_grad_clip), -matrix_grad_clip)
+
+        sp = lr * gamma * kb_curr
+        eta_adapt_drive = eta_drive * spring_eta_adapt_scale
+        b_cand = (b_prev - eta_adapt_drive * delta_adapt + sp * b0_prev) / (1.0 + sp)
+        b_next = tl.where(act_mask, b_prev + gate_v * (b_cand - b_prev), b_prev)
+
+        omk = tl.maximum(1.0 - kb_curr, 0.0)
+        if SHIELD_IS_4:
+            omk2 = omk * omk
+            shield = omk2 * omk2
+        else:
+            shield = tl.where(omk > 0.0, tl.exp(shield_power * tl.log(tl.maximum(omk, 1e-30))), 0.0)
+
+        b0_cand = b0_prev + beta * shield * (b_next - b0_prev)
+        b0_next = tl.where(act_mask, b0_prev + gate_v * (b0_cand - b0_prev), b0_prev)
+
+        diff = b_next - b0_next
+        g_align = tl.exp(-(diff * diff) * inv_2_sigma_a2)
+        kb_raw = kb_curr + ak * (1.0 - kb_curr) * g_err * g_align
+        if HAS_K_CAP:
+            k_cap_v = tl.load(k_cap_ptr + offs_n * stride_kcap, mask=n_mask, other=1.0).to(tl.float32)
+            kb_cand = tl.maximum(tl.minimum(tl.maximum(kb_curr, tl.minimum(k_cap_v, kb_raw)), 1.0), 0.0)
+        else:
+            kb_cand = tl.maximum(tl.minimum(kb_raw, 1.0), 0.0)
+        kb_next = tl.where(act_mask, kb_curr + gate_v * (kb_cand - kb_curr), kb_prev)
+
+        tl.store(b_ptr + offs_n, b_next, mask=n_mask)
+        tl.store(b0_ptr + offs_n, b0_next, mask=n_mask)
+        tl.store(kb_ptr + offs_n, kb_next, mask=n_mask)
+        tl.store(v_ptr + offs_n, v_next, mask=n_mask)
+        tl.store(m_ptr + offs_n, m_next, mask=n_mask)
+        tl.store(s_ptr + offs_n, s_next, mask=n_mask)
+
 
 # ----------------------------------------------------------------------
 # Python Launch Wrappers (Zero-Autograd, Zero-Sync, Contiguous Guarded)
@@ -1243,14 +1354,16 @@ def triton_implicit_euler_spring_update(
 
     allowed_shapes = ((), (1,), (1, 1), (out_dim,), (out_dim, 1))
     gate = torch.ones((), device=dev, dtype=torch.float32) if update_gate is None else update_gate.to(device=dev, dtype=torch.float32)
-    kgate = gate if k_update_gate is None else (gate * k_update_gate.to(device=dev, dtype=torch.float32))
-    if gate.shape not in allowed_shapes or kgate.shape not in allowed_shapes:
-        raise ValueError(
-            f"update_gate/k_update_gate shape must be one of {allowed_shapes}, "
-            f"got {tuple(gate.shape)} and {tuple(kgate.shape)}."
-        )
+    if gate.shape not in allowed_shapes:
+        raise ValueError(f"update_gate shape must be one of {allowed_shapes}, got {tuple(gate.shape)}.")
     gate_1d = gate.contiguous().reshape(-1)
-    kgate_1d = kgate.contiguous().reshape(-1)
+    if k_update_gate is None:
+        kgate_1d = gate_1d
+    else:
+        kg_raw = k_update_gate.to(device=dev, dtype=torch.float32)
+        if kg_raw.shape not in allowed_shapes:
+            raise ValueError(f"k_update_gate shape must be one of {allowed_shapes}, got {tuple(kg_raw.shape)}.")
+        kgate_1d = (gate_1d * kg_raw.contiguous().reshape(-1)).contiguous()
     stride_gate_r = 0 if gate_1d.numel() == 1 else 1
     stride_kgate_r = 0 if kgate_1d.numel() == 1 else 1
 
@@ -1331,14 +1444,16 @@ def triton_adaptive_spring_update(
 
     allowed_shapes = ((), (1,), (1, 1), (out_dim,), (out_dim, 1))
     gate = torch.ones((), device=dev, dtype=torch.float32) if update_gate is None else update_gate.to(device=dev, dtype=torch.float32)
-    kgate = gate if k_update_gate is None else (gate * k_update_gate.to(device=dev, dtype=torch.float32))
-    if gate.shape not in allowed_shapes or kgate.shape not in allowed_shapes:
-        raise ValueError(
-            f"update_gate/k_update_gate shape must be one of {allowed_shapes}, "
-            f"got {tuple(gate.shape)} and {tuple(kgate.shape)}."
-        )
+    if gate.shape not in allowed_shapes:
+        raise ValueError(f"update_gate shape must be one of {allowed_shapes}, got {tuple(gate.shape)}.")
     gate_1d = gate.contiguous().reshape(-1)
-    kgate_1d = kgate.contiguous().reshape(-1)
+    if k_update_gate is None:
+        kgate_1d = gate_1d
+    else:
+        kg_raw = k_update_gate.to(device=dev, dtype=torch.float32)
+        if kg_raw.shape not in allowed_shapes:
+            raise ValueError(f"k_update_gate shape must be one of {allowed_shapes}, got {tuple(kg_raw.shape)}.")
+        kgate_1d = (gate_1d * kg_raw.contiguous().reshape(-1)).contiguous()
     stride_gate_r = 0 if gate_1d.numel() == 1 else 1
     stride_kgate_r = 0 if kgate_1d.numel() == 1 else 1
 
@@ -1409,6 +1524,120 @@ def triton_adaptive_spring_update(
         float(cfg.spring_momentum_k_damp),
         float(cfg.spring_eta_adapt_scale),
         BLOCK_N=block_n,
+        SHIELD_IS_4=(cfg.shield_power == 4.0),
+        num_warps=warps,
+    )
+
+
+@torch.no_grad()
+def triton_adaptive_spring_vector_update(
+    b: torch.Tensor,
+    b0: torch.Tensor,
+    kb: torch.Tensor,
+    adapt_v: torch.Tensor,
+    adapt_m: torch.Tensor,
+    adapt_s: torch.Tensor,
+    grad: torch.Tensor,
+    lr: float | torch.Tensor,
+    e_norm_ema: torch.Tensor,
+    cfg: SpringV6Config,
+    alpha_k_scale: float = 1.0,
+    k_cap: torch.Tensor | None = None,
+    plasticity_scale: torch.Tensor | None = None,
+    update_gate: torch.Tensor | None = None,
+) -> None:
+    """In-place single-launch Triton Level 7B adaptive RMS + stiffness-damped momentum update for `SpringVector`."""
+    _require_triton_cuda(b, "triton_adaptive_spring_vector_update")
+    if b.dtype != torch.float32:
+        raise RuntimeError(f"triton_adaptive_spring_vector_update requires float32 master tensors, got {b.dtype}.")
+    if b.ndim != 1:
+        raise ValueError(f"triton_adaptive_spring_vector_update requires 1D tensors, got shape {tuple(b.shape)}.")
+    if not (
+        b.is_contiguous()
+        and b0.is_contiguous()
+        and kb.is_contiguous()
+        and adapt_v.is_contiguous()
+        and adapt_m.is_contiguous()
+        and adapt_s.is_contiguous()
+    ):
+        raise RuntimeError(
+            "triton_adaptive_spring_vector_update requires contiguous (b, b0, kb, adapt_v, adapt_m, adapt_s) tensors."
+        )
+    dim = int(b.shape[0])
+    if dim < 1 or dim > 2048:
+        raise RuntimeError(f"triton_adaptive_spring_vector_update supports 1 <= dim <= 2048, got dim={dim}.")
+    for name_t, tensor_t in (
+        ("b0", b0),
+        ("kb", kb),
+        ("adapt_v", adapt_v),
+        ("adapt_m", adapt_m),
+        ("adapt_s", adapt_s),
+    ):
+        if tensor_t.dtype != torch.float32 or tensor_t.shape != b.shape:
+            raise ValueError(
+                f"triton_adaptive_spring_vector_update expects {name_t} float32 shape {tuple(b.shape)}, "
+                f"got {tensor_t.dtype} {tuple(tensor_t.shape)}."
+            )
+    if grad.shape != b.shape:
+        raise ValueError(
+            f"triton_adaptive_spring_vector_update expects grad shape {tuple(b.shape)}, got {tuple(grad.shape)}."
+        )
+    dev = b.device
+
+    lr_t = lr.to(device=dev, dtype=torch.float32) if isinstance(lr, torch.Tensor) else torch.tensor(float(lr), device=dev, dtype=torch.float32)
+    eta_drive = lr_t if plasticity_scale is None else lr_t * torch.clamp(plasticity_scale.to(device=dev, dtype=torch.float32), 0.0, 1.0)
+    g_err = torch.exp(-e_norm_ema.to(device=dev, dtype=torch.float32) / (2.0 * cfg.sigma_e * cfg.sigma_e))
+
+    allowed_shapes = ((), (1,), (dim,))
+    gate = torch.ones((), device=dev, dtype=torch.float32) if update_gate is None else update_gate.to(device=dev, dtype=torch.float32)
+    if gate.shape not in allowed_shapes:
+        raise ValueError(f"update_gate shape must be one of {allowed_shapes}, got {tuple(gate.shape)}.")
+    gate_1d = gate.contiguous().reshape(-1)
+    stride_gate = 0 if gate_1d.numel() == 1 else 1
+
+    has_k_cap = k_cap is not None
+    if has_k_cap:
+        kc_t = k_cap.to(device=dev, dtype=torch.float32)
+        if kc_t.shape not in allowed_shapes:
+            raise ValueError(f"k_cap shape must be one of {allowed_shapes}, got {tuple(kc_t.shape)}.")
+        kcap_1d = kc_t.contiguous().reshape(-1)
+        stride_kcap = 0 if kcap_1d.numel() == 1 else 1
+    else:
+        kcap_1d = lr_t
+        stride_kcap = 0
+
+    g_c = grad.to(device=dev, dtype=torch.float32).contiguous()
+    block_n = max(16, triton.next_power_of_2(dim))
+    warps = 8 if block_n >= 1024 else 4
+    inv_2_sa2 = 1.0 / (2.0 * cfg.sigma_a * cfg.sigma_a)
+    ak = float(cfg.alpha_k * alpha_k_scale)
+    has_beta1 = cfg.spring_beta1 > 0.0
+    log_beta1 = math.log(cfg.spring_beta1) if has_beta1 else 0.0
+    log_beta2 = math.log(cfg.spring_beta2)
+
+    _adaptive_spring_vector_update_kernel[(1,)](
+        b, b0, kb, adapt_v, adapt_m, adapt_s,
+        g_c, lr_t, eta_drive, g_err, gate_1d, kcap_1d,
+        dim,
+        stride_gate,
+        stride_kcap,
+        float(cfg.matrix_grad_clip),
+        float(cfg.gamma),
+        float(cfg.beta),
+        float(cfg.shield_power),
+        inv_2_sa2,
+        ak,
+        float(cfg.spring_beta1),
+        float(cfg.spring_beta2),
+        log_beta1,
+        log_beta2,
+        float(cfg.spring_rms_eps),
+        float(cfg.spring_rms_clip),
+        float(cfg.spring_momentum_k_damp),
+        float(cfg.spring_eta_adapt_scale),
+        BLOCK_N=block_n,
+        HAS_BETA1=has_beta1,
+        HAS_K_CAP=has_k_cap,
         SHIELD_IS_4=(cfg.shield_power == 4.0),
         num_warps=warps,
     )

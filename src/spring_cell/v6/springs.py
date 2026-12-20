@@ -12,6 +12,12 @@ import math
 import torch
 
 from .config import SpringV6Config
+from .triton_kernels import (
+    should_use_triton,
+    triton_adaptive_spring_update,
+    triton_adaptive_spring_vector_update,
+    triton_implicit_euler_spring_update,
+)
 
 _STIFF_MIN: float = 0.0
 _STIFF_MAX: float = 1.0
@@ -195,6 +201,36 @@ class SpringMatrix:
 
         Returns per-row effective stiffness `(out_dim,)` for paired bias cap.
         """
+        use_tri = should_use_triton(cfg.use_triton, self.W)
+        if use_tri and cfg.use_triton != "on":
+            use_tri = self.W.dtype == torch.float32 and self.in_dim <= 2048
+        if use_tri:
+            if cfg.spring_optimizer == "factored_rms_mom":
+                if self._adapt_r is None:
+                    self.init_adaptive_state()
+                assert (
+                    self._adapt_r is not None
+                    and self._adapt_c is not None
+                    and self._adapt_m is not None
+                    and self._adapt_s is not None
+                    and self._adapt_s_glob is not None
+                )
+                triton_adaptive_spring_update(
+                    self.W, self.W0, self.K, self.U,
+                    self._adapt_r, self._adapt_c, self._adapt_m, self._adapt_s, self._adapt_s_glob,
+                    grad, activity_in, lr, e_norm_ema, cfg,
+                    alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale,
+                    update_gate=update_gate, k_update_gate=k_update_gate,
+                )
+            else:
+                triton_implicit_euler_spring_update(
+                    self.W, self.W0, self.K, self.U,
+                    grad, activity_in, lr, e_norm_ema, cfg,
+                    alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale,
+                    update_gate=update_gate, k_update_gate=k_update_gate,
+                )
+            return self.effective_stiffness_rows()
+
         dt = self.master_dtype
         act_m = activity_in.to(dt)
         lr_t = lr.to(dt) if isinstance(lr, torch.Tensor) else torch.tensor(float(lr), device=self.device, dtype=dt)
@@ -456,6 +492,22 @@ class SpringVector:
         update_gate: torch.Tensor | None = None,
     ) -> None:
         """Zero-sync Implicit Euler + Quartic Anchor Shield update for protected bias / RMSNorm gain."""
+        if cfg.spring_optimizer == "factored_rms_mom":
+            use_tri = should_use_triton(cfg.use_triton, self.b)
+            if use_tri and cfg.use_triton != "on":
+                use_tri = self.b.dtype == torch.float32 and self.dim <= 2048
+            if use_tri:
+                if self._adapt_v is None:
+                    self.init_adaptive_state()
+                assert self._adapt_v is not None and self._adapt_m is not None and self._adapt_s is not None
+                triton_adaptive_spring_vector_update(
+                    self.b, self.b0, self.kb, self._adapt_v, self._adapt_m, self._adapt_s,
+                    grad, lr, e_norm_ema, cfg,
+                    alpha_k_scale=alpha_k_scale, k_cap=k_cap,
+                    plasticity_scale=plasticity_scale, update_gate=update_gate,
+                )
+                return
+
         dt = self.master_dtype
         lr_t = lr.to(dt) if isinstance(lr, torch.Tensor) else torch.tensor(float(lr), device=self.device, dtype=dt)
         gate = (

@@ -129,6 +129,11 @@ class SpringV6Config:
     spring_momentum_k_damp: float = 1.0
     spring_eta_adapt_scale: float = 0.05
 
+    # Level 7B Opt-In Hourglass v2 & Adaptive Backbone Plasticity Shield (defaults keep v7.0.0 bitwise identical)
+    hourglass_v2: bool = False
+    backbone_eta_mult: float = 1.0
+    backbone_k_shield_power: float = 0.0
+
     # Continual Sparse Spring-MoE Routing & Lifecycle
     beta_ctx: float = 0.12
     eta_proto: float = 0.08
@@ -213,6 +218,11 @@ class SpringV6Config:
         _check_float("spring_rms_clip", self.spring_rms_clip, min_excl=0.0)
         _check_float("spring_momentum_k_damp", self.spring_momentum_k_damp, min_incl=0.0, max_incl=1.0)
         _check_float("spring_eta_adapt_scale", self.spring_eta_adapt_scale, min_excl=0.0, max_incl=10.0)
+
+        if not isinstance(self.hourglass_v2, bool):
+            raise TypeError(f"hourglass_v2 must be a bool, got {type(self.hourglass_v2).__name__}.")
+        _check_float("backbone_eta_mult", self.backbone_eta_mult, min_excl=0.0, max_incl=1.0)
+        _check_float("backbone_k_shield_power", self.backbone_k_shield_power, min_incl=0.0, max_incl=8.0)
 
         _check_float("beta_ctx", self.beta_ctx, min_excl=0.0, max_incl=1.0)
         _check_float("eta_proto", self.eta_proto, min_excl=0.0, max_incl=1.0)

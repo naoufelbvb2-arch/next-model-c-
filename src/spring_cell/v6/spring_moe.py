@@ -23,7 +23,6 @@ from .springs import (
     l2_normalize_with_radius,
     silu_forward_and_deriv,
 )
-from .triton_kernels import should_use_triton, triton_adaptive_spring_update, triton_implicit_euler_spring_update
 
 EXPERT_DORMANT: int = 0
 EXPERT_MATURING: int = 1
@@ -129,72 +128,18 @@ class _SpringFFNExpert:
         plasticity_scale: torch.Tensor | None = None,
         update_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        use_tri = should_use_triton(cfg.use_triton, self.W1.W)
-        if use_tri and cfg.use_triton != "on":
-            use_tri = self.W1.W.dtype == torch.float32 and self.W1.in_dim <= 2048 and self.W2.in_dim <= 2048
-        is_adapt = cfg.spring_optimizer == "factored_rms_mom"
-        if use_tri:
-            if is_adapt:
-                if self.W1._adapt_r is None:
-                    self.W1.init_adaptive_state()
-                assert (
-                    self.W1._adapt_r is not None
-                    and self.W1._adapt_c is not None
-                    and self.W1._adapt_m is not None
-                    and self.W1._adapt_s is not None
-                    and self.W1._adapt_s_glob is not None
-                )
-                triton_adaptive_spring_update(
-                    self.W1.W, self.W1.W0, self.W1.K, self.W1.U,
-                    self.W1._adapt_r, self.W1._adapt_c, self.W1._adapt_m, self.W1._adapt_s, self.W1._adapt_s_glob,
-                    grads["W1"], act_x, lr, e_norm_ema, cfg,
-                    alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
-                )
-            else:
-                triton_implicit_euler_spring_update(
-                    self.W1.W, self.W1.W0, self.W1.K, self.W1.U,
-                    grads["W1"], act_x, lr, e_norm_ema, cfg,
-                    alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
-                )
-            k1 = self.W1.effective_stiffness_rows()
-        else:
-            k1 = self.W1.spring_update(
-                grads["W1"], act_x, lr, e_norm_ema, cfg,
-                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
-            )
+        k1 = self.W1.spring_update(
+            grads["W1"], act_x, lr, e_norm_ema, cfg,
+            alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
+        )
         self.b1.spring_update(
             grads["b1"], lr, e_norm_ema, cfg,
             alpha_k_scale=alpha_k_scale, k_cap=k1, plasticity_scale=plasticity_scale, update_gate=update_gate,
         )
-        if use_tri:
-            if is_adapt:
-                if self.W2._adapt_r is None:
-                    self.W2.init_adaptive_state()
-                assert (
-                    self.W2._adapt_r is not None
-                    and self.W2._adapt_c is not None
-                    and self.W2._adapt_m is not None
-                    and self.W2._adapt_s is not None
-                    and self.W2._adapt_s_glob is not None
-                )
-                triton_adaptive_spring_update(
-                    self.W2.W, self.W2.W0, self.W2.K, self.W2.U,
-                    self.W2._adapt_r, self.W2._adapt_c, self.W2._adapt_m, self.W2._adapt_s, self.W2._adapt_s_glob,
-                    grads["W2"], act_h1, lr, e_norm_ema, cfg,
-                    alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
-                )
-            else:
-                triton_implicit_euler_spring_update(
-                    self.W2.W, self.W2.W0, self.W2.K, self.W2.U,
-                    grads["W2"], act_h1, lr, e_norm_ema, cfg,
-                    alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
-                )
-            k2 = self.W2.effective_stiffness_rows()
-        else:
-            k2 = self.W2.spring_update(
-                grads["W2"], act_h1, lr, e_norm_ema, cfg,
-                alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
-            )
+        k2 = self.W2.spring_update(
+            grads["W2"], act_h1, lr, e_norm_ema, cfg,
+            alpha_k_scale=alpha_k_scale, plasticity_scale=plasticity_scale, update_gate=update_gate,
+        )
         self.b2.spring_update(
             grads["b2"], lr, e_norm_ema, cfg,
             alpha_k_scale=alpha_k_scale, k_cap=k2, plasticity_scale=plasticity_scale, update_gate=update_gate,

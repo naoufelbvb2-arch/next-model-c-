@@ -303,6 +303,28 @@ class SpringV6Network:
             self.decoder.W_out,
         ):
             sp.init_adaptive_state()
+        if self._config.hourglass_v2:
+            assert (
+                self.decoder.v2_W_c_in is not None
+                and self.decoder.v2_norm is not None
+                and self.decoder.v2_W_val is not None
+                and self.decoder.v2_b_val is not None
+                and self.decoder.v2_W_gate is not None
+                and self.decoder.v2_b_gate is not None
+                and self.decoder.v2_W_proj is not None
+                and self.decoder.v2_b_proj is not None
+            )
+            for sp in (
+                self.decoder.v2_W_c_in,
+                self.decoder.v2_norm,
+                self.decoder.v2_W_val,
+                self.decoder.v2_b_val,
+                self.decoder.v2_W_gate,
+                self.decoder.v2_b_gate,
+                self.decoder.v2_W_proj,
+                self.decoder.v2_b_proj,
+            ):
+                sp.init_adaptive_state()
         for blk in self.blocks:
             blk.norm_gd.init_adaptive_state()
             for sp in (
@@ -555,14 +577,24 @@ class SpringV6Network:
 
     @torch.no_grad()
     def _backbone_plasticity_scale(self) -> torch.Tensor | None:
-        """Gradual plasticity shield `(1 - k_eff_bar)` for shared backbone (Section 6, 0-sync)."""
-        if not self._config.protect_backbone:
+        """Zero-sync Adaptive Backbone Plasticity Shield for shared backbone (Levels 6A & 7B)."""
+        cfg = self._config
+        use_v7b_shield = (cfg.backbone_eta_mult < 1.0) or (cfg.backbone_k_shield_power > 0.0)
+        if not cfg.protect_backbone and not use_v7b_shield:
             return None
         k_sum = self.encoder.effective_stiffness() + self.decoder.effective_stiffness()
         for blk in self.blocks:
             k_sum = k_sum + blk.backbone_effective_stiffness()
-        k_bar = k_sum / float(self._config.depth + 2)
-        return torch.clamp(1.0 - k_bar, min=0.05, max=1.0)
+        k_bar = k_sum / float(cfg.depth + 2)
+        omk = torch.clamp(1.0 - k_bar, min=0.05, max=1.0)
+        if not use_v7b_shield:
+            return omk
+        scale = omk if cfg.protect_backbone else torch.ones_like(omk)
+        if cfg.backbone_k_shield_power > 0.0:
+            scale = scale * omk.pow(cfg.backbone_k_shield_power)
+        if cfg.backbone_eta_mult < 1.0:
+            scale = scale * cfg.backbone_eta_mult
+        return torch.clamp(scale, min=0.01, max=1.0)
 
     @torch.no_grad()
     def train_chunk(
