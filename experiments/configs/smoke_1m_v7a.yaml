@@ -1,0 +1,65 @@
+# Level 7A — 1M Adaptive Factored-RMS Momentum Springs Smoke Config (`v7.0.0-locked`)
+name: smoke_1m_v7a
+model_kind: spring_v6
+preset: preset_1m
+seed: 20266101
+device: auto
+compute_dtype: auto
+batch_size: 16
+chunk_bytes: 256
+eval_batch_size: 8
+hot_plug_before_phase3: 2
+relax_steps: 5
+checkpoint_every_steps: 100
+profile_warmup_steps: 3
+profile_steps: 5
+vram_probe_seq_lens: [128, 512, 2048]
+generation_bytes: 128
+generation_temperature: 0.8
+output_dir: runs/smoke_1m_v7a
+
+model_overrides:
+  auto_wake: true
+  protect_backbone: true
+  k_pc: 1
+  error_ema_init: 1.0
+  alpha_k: 0.014
+  shared_alpha_k_mult: 0.6
+  k_locked_threshold: 0.30
+  spring_optimizer: factored_rms_mom
+  spring_beta1: 0.90
+  spring_beta2: 0.99
+  spring_rms_clip: 1.0
+  spring_momentum_k_damp: 1.0
+  spring_eta_adapt_scale: 0.05
+
+phases:
+  - name: prose
+    dataset_id: roneneldan/TinyStories
+    dataset_config: null
+    train_split: train
+    val_split: validation
+    format_kind: text
+    train_bytes: 2097152
+    val_bytes: 262144
+    prompt: "Once upon a time, beside a quiet harbor,"
+
+  - name: math
+    dataset_id: openai/gsm8k
+    dataset_config: main
+    train_split: train
+    val_split: test
+    format_kind: qa
+    train_bytes: 2097152
+    val_bytes: 262144
+    prompt: "A bakery makes 24 loaves in the morning and sells 9."
+
+  - name: code
+    dataset_id: iamtarun/python_code_instructions_18k_alpaca
+    dataset_config: null
+    train_split: train
+    val_split: null
+    format_kind: instruction_output
+    train_bytes: 2097152
+    val_bytes: 262144
+    prompt: "Write a Python function to compute the sum of a list.\ndef "

@@ -261,6 +261,8 @@ class SpringV6Network:
         ]
         self.trunk_out_norm: RMSNorm = RMSNorm(cfg.d_model, cfg.rmsnorm_eps, self._device, self._master_dtype)
         self.decoder: FastByteDecoder = FastByteDecoder(cfg, self._gen, self._device, self._master_dtype)
+        if cfg.spring_optimizer == "factored_rms_mom":
+            self._init_adaptive_states()
 
         # Persistent float64 lifecycle & telemetry counters (zero-sync on device)
         self.e_norm_ema: torch.Tensor = torch.tensor(
@@ -279,6 +281,47 @@ class SpringV6Network:
         self.prev_c_hat: torch.Tensor = torch.zeros(
             (1, cfg.d_model), device=self._device, dtype=self._compute_dtype, requires_grad=False
         )
+
+    @torch.no_grad()
+    def _init_adaptive_states(self) -> None:
+        """Eagerly allocate zero-initialized Level 7A factored-RMS buffers across every spring matrix/vector."""
+        for bb in (self.encoder.backbone, self.decoder.backbone):
+            for sp in (bb.emb, bb.conv_w, bb.conv_b, bb.W_u, bb.b_u, bb.W_g, bb.b_g, bb.norm):
+                sp.init_adaptive_state()
+        for sp in (
+            self.encoder.W_loc_proj,
+            self.encoder.b_loc_proj,
+            self.encoder.W_loc_head,
+            self.encoder.W_up,
+            self.encoder.b_up,
+            self.router_concept_norm,
+            self.trunk_out_norm,
+            self.decoder.W_x,
+            self.decoder.W_c,
+            self.decoder.b_u,
+            self.decoder.norm_u,
+            self.decoder.W_out,
+        ):
+            sp.init_adaptive_state()
+        for blk in self.blocks:
+            blk.norm_gd.init_adaptive_state()
+            for sp in (
+                blk.gd.conv_w,
+                blk.gd.conv_b,
+                blk.gd.W_q,
+                blk.gd.W_k,
+                blk.gd.W_u,
+                blk.gd.W_gamma,
+                blk.gd.b_gamma,
+                blk.gd.W_beta,
+                blk.gd.b_beta,
+                blk.gd.W_o,
+            ):
+                sp.init_adaptive_state()
+            blk.norm_moe.init_adaptive_state()
+            blk.moe.shared_expert.init_adaptive_state()
+            for exp in blk.moe.experts:
+                exp.init_adaptive_state()
 
     @property
     def config(self) -> SpringV6Config:

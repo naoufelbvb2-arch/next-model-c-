@@ -1,6 +1,6 @@
 """Level 6A Scalable Zero-Autograd Spring-PC Engine (`v6.0.0-locked`)."""
 
-from .config import BYTE_VOCAB_SIZE, V6_SCHEMA_VERSION, VALID_USE_TRITON, SpringV6Config
+from .config import BYTE_VOCAB_SIZE, V6_SCHEMA_VERSION, VALID_SPRING_OPTIMIZERS, VALID_USE_TRITON, SpringV6Config
 from .gated_delta import PredictiveGatedDeltaLayer
 from .hourglass import (
     BOS_ID,
@@ -34,6 +34,7 @@ from .springs import (
 from .triton_kernels import (
     is_triton_available,
     should_use_triton,
+    triton_adaptive_spring_update,
     triton_gated_delta_bwd,
     triton_gated_delta_fwd,
     triton_gated_ema_bwd,
@@ -68,6 +69,7 @@ __all__ = [
     "SpringV6Network",
     "SpringVector",
     "V6_SCHEMA_VERSION",
+    "VALID_SPRING_OPTIMIZERS",
     "VALID_USE_TRITON",
     "clip_matrix_grad",
     "clip_token_norm",
@@ -76,6 +78,7 @@ __all__ = [
     "l2_normalize_with_radius",
     "should_use_triton",
     "silu_forward_and_deriv",
+    "triton_adaptive_spring_update",
     "triton_gated_delta_bwd",
     "triton_gated_delta_fwd",
     "triton_gated_ema_bwd",

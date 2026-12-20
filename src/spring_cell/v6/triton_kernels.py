@@ -638,6 +638,7 @@ if _TRITON_AVAILABLE:  # pragma: no cover - compiled and executed on CUDA + Trit
         gate_ptr,
         kgate_ptr,
         in_dim,
+        inv_in_dim,
         stride_wr,
         stride_wc,
         stride_gr,
@@ -717,6 +718,138 @@ if _TRITON_AVAILABLE:  # pragma: no cover - compiled and executed on CUDA + Trit
         tl.store(w0_row_ptr + w_col, w0_next, mask=n_mask)
         tl.store(k_row_ptr + w_col, k_next, mask=n_mask)
         tl.store(u_row_ptr + w_col, u_next, mask=n_mask)
+
+    # ------------------------------------------------------------------
+    # Kernel #3D (Level 7A): Fused Row-Wise Adaptive Factored-RMS Spring Update
+    # ------------------------------------------------------------------
+
+    @triton.jit
+    def _adaptive_spring_update_kernel(
+        w_ptr,
+        w0_ptr,
+        k_ptr,
+        u_ptr,
+        m_ptr,
+        grad_ptr,
+        act_ptr,
+        r_hat_ptr,
+        c_hat_ptr,
+        r_hat_mean_ptr,
+        b1_corr_ptr,
+        lr_ptr,
+        eta_drive_ptr,
+        g_err_ptr,
+        gate_ptr,
+        kgate_ptr,
+        in_dim,
+        inv_in_dim,
+        stride_wr,
+        stride_wc,
+        stride_mr,
+        stride_mc,
+        stride_gr,
+        stride_gc,
+        stride_gate_r,
+        stride_kgate_r,
+        matrix_grad_clip,
+        gamma,
+        beta,
+        shield_power,
+        rho_u,
+        u_floor,
+        u_scale,
+        eps_z,
+        inv_2_sigma_a2,
+        ak,
+        spring_beta1,
+        spring_rms_eps,
+        spring_rms_clip,
+        spring_momentum_k_damp,
+        spring_eta_adapt_scale,
+        BLOCK_N: tl.constexpr,
+        SHIELD_IS_4: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        gate_r = tl.load(gate_ptr + row * stride_gate_r).to(tl.float32)
+        kgate_r = tl.load(kgate_ptr + row * stride_kgate_r).to(tl.float32)
+        r_hat_r = tl.load(r_hat_ptr + row).to(tl.float32)
+        r_hat_m = tl.load(r_hat_mean_ptr).to(tl.float32)
+        b1_corr_r = tl.load(b1_corr_ptr + row).to(tl.float32)
+
+        offs_n = tl.arange(0, BLOCK_N)
+        n_mask = offs_n < in_dim
+        row_act = (gate_r > 0.0) & n_mask
+
+        w_row_ptr = w_ptr + row * stride_wr
+        w0_row_ptr = w0_ptr + row * stride_wr
+        k_row_ptr = k_ptr + row * stride_wr
+        u_row_ptr = u_ptr + row * stride_wr
+        m_row_ptr = m_ptr + row * stride_mr
+        g_row_ptr = grad_ptr + row * stride_gr
+        w_col = offs_n * stride_wc
+        m_col = offs_n * stride_mc
+        g_col = offs_n * stride_gc
+
+        W = tl.load(w_row_ptr + w_col, mask=n_mask, other=0.0).to(tl.float32)
+        W0 = tl.load(w0_row_ptr + w_col, mask=n_mask, other=0.0).to(tl.float32)
+        K = tl.load(k_row_ptr + w_col, mask=n_mask, other=0.0).to(tl.float32)
+        U = tl.load(u_row_ptr + w_col, mask=n_mask, other=0.0).to(tl.float32)
+        m_prev_raw = tl.load(m_row_ptr + m_col, mask=n_mask, other=0.0)
+        m_prev = m_prev_raw.to(tl.float32)
+        g_raw = tl.load(g_row_ptr + g_col, mask=n_mask, other=0.0).to(tl.float32)
+        act = tl.load(act_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+        c_hat = tl.load(c_hat_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+
+        lr = tl.load(lr_ptr).to(tl.float32)
+        eta_drive = tl.load(eta_drive_ptr).to(tl.float32)
+        g_err = tl.load(g_err_ptr).to(tl.float32)
+
+        # Factored RMS normalization + per-row Adafactor RMS clipping
+        v_hat = (r_hat_r * c_hat) / r_hat_m
+        u_norm = g_raw / (tl.sqrt(tl.maximum(v_hat, 0.0)) + spring_rms_eps)
+        rms_u = tl.sqrt(tl.sum(tl.where(n_mask, u_norm * u_norm, 0.0), axis=0) * inv_in_dim)
+        u_tilde = u_norm / tl.maximum(rms_u / spring_rms_clip, 1.0)
+
+        # Stiffness-damped momentum with bitwise zero-gate freeze & storage-dtype rounding parity
+        k_curr = tl.maximum(tl.minimum(K, 1.0), 0.0)
+        b1_eff = spring_beta1 * (1.0 - spring_momentum_k_damp * k_curr)
+        m_cand = (1.0 - gate_r) * m_prev + gate_r * (b1_eff * m_prev + (1.0 - spring_beta1) * u_tilde)
+        m_store = tl.where(row_act, m_cand.to(m_ptr.dtype.element_ty), m_prev_raw)
+        m_next_f = m_store.to(tl.float32)
+
+        delta_adapt = tl.maximum(tl.minimum(m_next_f / b1_corr_r, matrix_grad_clip), -matrix_grad_clip)
+        sp = lr * gamma * k_curr
+        eta_adapt_drive = eta_drive * spring_eta_adapt_scale
+        w_cand = (W - eta_adapt_drive * delta_adapt + sp * W0) / (1.0 + sp)
+        w_next = tl.where(row_act, W + gate_r * (w_cand - W), W)
+
+        omk = tl.maximum(1.0 - k_curr, 0.0)
+        if SHIELD_IS_4:
+            omk2 = omk * omk
+            shield = omk2 * omk2
+        else:
+            shield = tl.where(omk > 0.0, tl.exp(shield_power * tl.log(tl.maximum(omk, 1e-30))), 0.0)
+
+        w0_cand = W0 + beta * shield * (w_next - W0)
+        w0_next = W0 + gate_r * (w0_cand - W0)
+
+        u_cand = (1.0 - rho_u) * U + rho_u * (tl.abs(w_next) * act)
+        u_next = U + gate_r * (u_cand - U)
+
+        u_max = tl.max(tl.where(n_mask, u_next, -1e30), axis=0)
+        denom = tl.maximum(u_max, u_scale) - u_floor + eps_z
+        s_sel = tl.maximum(tl.minimum((u_next - u_floor) / denom, 1.0), 0.0)
+
+        diff = w_next - w0_next
+        g_align = tl.exp(-(diff * diff) * inv_2_sigma_a2)
+        k_cand = tl.maximum(tl.minimum(k_curr + ak * (1.0 - k_curr) * g_err * g_align * s_sel, 1.0), 0.0)
+        k_next = k_curr + kgate_r * (k_cand - k_curr)
+
+        tl.store(w_row_ptr + w_col, w_next, mask=n_mask)
+        tl.store(w0_row_ptr + w_col, w0_next, mask=n_mask)
+        tl.store(k_row_ptr + w_col, k_next, mask=n_mask)
+        tl.store(u_row_ptr + w_col, u_next, mask=n_mask)
+        tl.store(m_row_ptr + m_col, m_store, mask=n_mask)
 
 
 # ----------------------------------------------------------------------
@@ -1132,6 +1265,7 @@ def triton_implicit_euler_spring_update(
         W, W0, K, U,
         g_c, act_c, lr_t, eta_drive, g_err, gate_1d, kgate_1d,
         in_dim,
+        1.0 / float(in_dim),
         W.stride(0), W.stride(1),
         g_c.stride(0), g_c.stride(1),
         stride_gate_r, stride_kgate_r,
@@ -1145,6 +1279,135 @@ def triton_implicit_euler_spring_update(
         float(cfg.eps_z),
         inv_2_sa2,
         ak,
+        BLOCK_N=block_n,
+        SHIELD_IS_4=(cfg.shield_power == 4.0),
+        num_warps=warps,
+    )
+
+
+@torch.no_grad()
+def triton_adaptive_spring_update(
+    W: torch.Tensor,
+    W0: torch.Tensor,
+    K: torch.Tensor,
+    U: torch.Tensor,
+    adapt_r: torch.Tensor,
+    adapt_c: torch.Tensor,
+    adapt_m: torch.Tensor,
+    adapt_s: torch.Tensor,
+    adapt_s_glob: torch.Tensor,
+    grad: torch.Tensor,
+    activity_in: torch.Tensor,
+    lr: float | torch.Tensor,
+    e_norm_ema: torch.Tensor,
+    cfg: SpringV6Config,
+    alpha_k_scale: float = 1.0,
+    plasticity_scale: torch.Tensor | None = None,
+    update_gate: torch.Tensor | None = None,
+    k_update_gate: torch.Tensor | None = None,
+) -> None:
+    """In-place fused Triton Level 7A Factored-RMS + Stiffness-Damped Momentum + Implicit Euler spring update."""
+    _require_triton_cuda(W, "triton_adaptive_spring_update")
+    if W.dtype != torch.float32:
+        raise RuntimeError(f"triton_adaptive_spring_update requires float32 master tensors, got {W.dtype}.")
+    if adapt_m.dtype not in (torch.float32, torch.bfloat16):
+        raise RuntimeError(f"triton_adaptive_spring_update requires float32/bfloat16 momentum, got {adapt_m.dtype}.")
+    if not (
+        W.is_contiguous()
+        and W0.is_contiguous()
+        and K.is_contiguous()
+        and U.is_contiguous()
+        and adapt_m.is_contiguous()
+    ):
+        raise RuntimeError("triton_adaptive_spring_update requires contiguous (W, W0, K, U, adapt_m) tensors.")
+    out_dim, in_dim = int(W.shape[0]), int(W.shape[1])
+    if in_dim > 2048:
+        raise RuntimeError(f"triton_adaptive_spring_update supports in_dim <= 2048, got in_dim={in_dim}.")
+    dev = W.device
+
+    lr_t = lr.to(device=dev, dtype=torch.float32) if isinstance(lr, torch.Tensor) else torch.tensor(float(lr), device=dev, dtype=torch.float32)
+    eta_drive = lr_t if plasticity_scale is None else lr_t * torch.clamp(plasticity_scale.to(device=dev, dtype=torch.float32), 0.0, 1.0)
+    g_err = torch.exp(-e_norm_ema.to(device=dev, dtype=torch.float32) / (2.0 * cfg.sigma_e * cfg.sigma_e))
+
+    allowed_shapes = ((), (1,), (1, 1), (out_dim,), (out_dim, 1))
+    gate = torch.ones((), device=dev, dtype=torch.float32) if update_gate is None else update_gate.to(device=dev, dtype=torch.float32)
+    kgate = gate if k_update_gate is None else (gate * k_update_gate.to(device=dev, dtype=torch.float32))
+    if gate.shape not in allowed_shapes or kgate.shape not in allowed_shapes:
+        raise ValueError(
+            f"update_gate/k_update_gate shape must be one of {allowed_shapes}, "
+            f"got {tuple(gate.shape)} and {tuple(kgate.shape)}."
+        )
+    gate_1d = gate.contiguous().reshape(-1)
+    kgate_1d = kgate.contiguous().reshape(-1)
+    stride_gate_r = 0 if gate_1d.numel() == 1 else 1
+    stride_kgate_r = 0 if kgate_1d.numel() == 1 else 1
+
+    # Vector-only 0-sync factored RMS statistics update (r, c, s, s_glob) in fp32 before single fused matrix launch
+    g_c = grad.to(device=dev, dtype=torch.float32).contiguous()
+    gate_row = gate_1d.expand(out_dim) if gate_1d.numel() == 1 else gate_1d
+    g_glob = gate_row.mean()
+    row_active = gate_row > 0.0
+
+    s_next = torch.where(row_active, adapt_s + gate_row, adapt_s)
+    s_glob_next = torch.where(g_glob > 0.0, adapt_s_glob + g_glob, adapt_s_glob)
+    one_m_b2 = 1.0 - cfg.spring_beta2
+    g_sq = g_c * g_c + 1e-30
+    r_mean = g_sq.mean(dim=1)
+    c_mean = g_sq.mean(dim=0)
+    r_alpha = one_m_b2 * gate_row
+    c_alpha = one_m_b2 * g_glob
+    r_next = torch.where(row_active, (1.0 - r_alpha) * adapt_r + r_alpha * r_mean, adapt_r)
+    c_next = torch.where(g_glob > 0.0, (1.0 - c_alpha) * adapt_c + c_alpha * c_mean, adapt_c)
+
+    adapt_r.copy_(r_next)
+    adapt_c.copy_(c_next)
+    adapt_s.copy_(s_next)
+    adapt_s_glob.copy_(s_glob_next)
+
+    b2_t = torch.tensor(cfg.spring_beta2, device=dev, dtype=torch.float32)
+    b2_row = (1.0 - torch.pow(b2_t, torch.clamp(s_next, min=1.0))).clamp(min=1e-12)
+    b2_glob = (1.0 - torch.pow(b2_t, torch.clamp(s_glob_next, min=1.0))).clamp(min=1e-12)
+    r_hat = (r_next / b2_row).contiguous()
+    c_hat = (c_next / b2_glob).contiguous()
+    r_hat_mean = r_hat.mean().clamp(min=1e-12).contiguous()
+
+    if cfg.spring_beta1 > 0.0:
+        b1_t = torch.tensor(cfg.spring_beta1, device=dev, dtype=torch.float32)
+        b1_corr = (1.0 - torch.pow(b1_t, torch.clamp(s_next, min=1.0))).clamp(min=1e-12).contiguous()
+    else:
+        b1_corr = torch.ones((out_dim,), device=dev, dtype=torch.float32)
+
+    act_c = activity_in.to(device=dev, dtype=torch.float32).contiguous()
+    block_n = max(16, triton.next_power_of_2(in_dim))
+    warps = 8 if block_n >= 1024 else 4
+    inv_2_sa2 = 1.0 / (2.0 * cfg.sigma_a * cfg.sigma_a)
+    ak = float(cfg.alpha_k * alpha_k_scale)
+
+    _adaptive_spring_update_kernel[(out_dim,)](
+        W, W0, K, U, adapt_m,
+        g_c, act_c, r_hat, c_hat, r_hat_mean, b1_corr,
+        lr_t, eta_drive, g_err, gate_1d, kgate_1d,
+        in_dim,
+        1.0 / float(in_dim),
+        W.stride(0), W.stride(1),
+        adapt_m.stride(0), adapt_m.stride(1),
+        g_c.stride(0), g_c.stride(1),
+        stride_gate_r, stride_kgate_r,
+        float(cfg.matrix_grad_clip),
+        float(cfg.gamma),
+        float(cfg.beta),
+        float(cfg.shield_power),
+        float(cfg.rho_u),
+        float(cfg.u_floor),
+        float(cfg.u_scale),
+        float(cfg.eps_z),
+        inv_2_sa2,
+        ak,
+        float(cfg.spring_beta1),
+        float(cfg.spring_rms_eps),
+        float(cfg.spring_rms_clip),
+        float(cfg.spring_momentum_k_damp),
+        float(cfg.spring_eta_adapt_scale),
         BLOCK_N=block_n,
         SHIELD_IS_4=(cfg.shield_power == 4.0),
         num_warps=warps,

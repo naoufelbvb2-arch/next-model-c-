@@ -20,6 +20,7 @@ from spring_cell.v6 import (
     SpringV6Network,
     is_triton_available,
     l2_normalize_with_radius,
+    triton_adaptive_spring_update,
     triton_implicit_euler_spring_update,
     triton_surprise_patcher_fwd,
 )
@@ -754,6 +755,105 @@ def _check_triton_parity_for_dtype(
             )
             _record(w_z0, w_t, "spring_zero_gate.W")
             _record(k_z0, k_t, "spring_zero_gate.K")
+
+    # 3D. Kernel #3D (Level 7A): Adaptive Factored-RMS Momentum Spring Update (`fp32` & `bf16` momentum + `gate=0`)
+    cfg_ad_off = SpringV6Config.preset_mini(
+        device=device, compute_dtype=dt_str, spring_optimizer="factored_rms_mom", use_triton="off"
+    )
+    cfg_ad_on = SpringV6Config.preset_mini(
+        device=device, compute_dtype=dt_str, spring_optimizer="factored_rms_mom", use_triton=_triton_mode
+    )
+    net_ad_off = SpringV6Network(cfg_ad_off, seed=20267001)
+    net_ad_on = SpringV6Network(cfg_ad_on, seed=20267001)
+    sp_ad_off = net_ad_off.blocks[0].moe.shared_expert.W1
+    sp_ad_on = net_ad_on.blocks[0].moe.shared_expert.W1
+    m_test_dt = torch.float32 if is_fp32 else torch.bfloat16
+    sp_ad_off.init_adaptive_state(m_dtype=m_test_dt)
+    sp_ad_on.init_adaptive_state(m_dtype=m_test_dt)
+    k_ad_init = torch.rand(sp_ad_off.K.shape, generator=gen, device=dev, dtype=torch.float32) * 0.7
+    u_ad_init = torch.rand(sp_ad_off.U.shape, generator=gen, device=dev, dtype=torch.float32) * 0.2
+    sp_ad_off.K.copy_(k_ad_init)
+    sp_ad_on.K.copy_(k_ad_init)
+    sp_ad_off.U.copy_(u_ad_init)
+    sp_ad_on.U.copy_(u_ad_init)
+    g_ad_1 = torch.randn(sp_ad_off.W.shape, generator=gen, device=dev, dtype=torch.float32) * 0.25
+    g_ad_2 = torch.randn(sp_ad_off.W.shape, generator=gen, device=dev, dtype=torch.float32) * 0.25
+    act_ad = torch.rand((sp_ad_off.in_dim,), generator=gen, device=dev, dtype=torch.float32)
+    plast_ad = torch.tensor(0.7, device=dev, dtype=torch.float32)
+    kgate_ad = torch.tensor(0.5, device=dev, dtype=torch.float32)
+    for g_step in (g_ad_1, g_ad_2):
+        sp_ad_off.spring_update(
+            g_step, act_ad, 0.04, e_ema, cfg_ad_off,
+            alpha_k_scale=0.5, plasticity_scale=plast_ad, update_gate=gate_one, k_update_gate=kgate_ad,
+        )
+        if _triton_mode == "on":
+            assert (
+                sp_ad_on._adapt_r is not None
+                and sp_ad_on._adapt_c is not None
+                and sp_ad_on._adapt_m is not None
+                and sp_ad_on._adapt_s is not None
+                and sp_ad_on._adapt_s_glob is not None
+            )
+            triton_adaptive_spring_update(
+                sp_ad_on.W, sp_ad_on.W0, sp_ad_on.K, sp_ad_on.U,
+                sp_ad_on._adapt_r, sp_ad_on._adapt_c, sp_ad_on._adapt_m, sp_ad_on._adapt_s, sp_ad_on._adapt_s_glob,
+                g_step, act_ad, 0.04, e_ema, cfg_ad_on,
+                alpha_k_scale=0.5, plasticity_scale=plast_ad, update_gate=gate_one, k_update_gate=kgate_ad,
+            )
+        else:
+            sp_ad_on.spring_update(
+                g_step, act_ad, 0.04, e_ema, cfg_ad_on,
+                alpha_k_scale=0.5, plasticity_scale=plast_ad, update_gate=gate_one, k_update_gate=kgate_ad,
+            )
+    assert sp_ad_off._adapt_r is not None and sp_ad_on._adapt_r is not None
+    assert sp_ad_off._adapt_c is not None and sp_ad_on._adapt_c is not None
+    assert sp_ad_off._adapt_m is not None and sp_ad_on._adapt_m is not None
+    assert sp_ad_off._adapt_s is not None and sp_ad_on._adapt_s is not None
+    assert sp_ad_off._adapt_s_glob is not None and sp_ad_on._adapt_s_glob is not None
+    for nm, a_t, b_t in (
+        ("adapt_spring.W", sp_ad_off.W, sp_ad_on.W),
+        ("adapt_spring.W0", sp_ad_off.W0, sp_ad_on.W0),
+        ("adapt_spring.K", sp_ad_off.K, sp_ad_on.K),
+        ("adapt_spring.U", sp_ad_off.U, sp_ad_on.U),
+        ("adapt_spring.r", sp_ad_off._adapt_r, sp_ad_on._adapt_r),
+        ("adapt_spring.c", sp_ad_off._adapt_c, sp_ad_on._adapt_c),
+        ("adapt_spring.m", sp_ad_off._adapt_m, sp_ad_on._adapt_m),
+        ("adapt_spring.s", sp_ad_off._adapt_s, sp_ad_on._adapt_s),
+        ("adapt_spring.s_glob", sp_ad_off._adapt_s_glob, sp_ad_on._adapt_s_glob),
+    ):
+        _record(a_t, b_t, nm)
+
+    # Zero-gate bitwise freeze on adaptive spring kernel
+    if _triton_mode == "on":
+        assert sp_ad_on._adapt_s_glob is not None
+        snap = (
+            sp_ad_on.W.clone(),
+            sp_ad_on.W0.clone(),
+            sp_ad_on.K.clone(),
+            sp_ad_on.U.clone(),
+            sp_ad_on._adapt_r.clone(),
+            sp_ad_on._adapt_c.clone(),
+            sp_ad_on._adapt_m.clone(),
+            sp_ad_on._adapt_s.clone(),
+            sp_ad_on._adapt_s_glob.clone(),
+        )
+        gate_zero_ad = torch.tensor(0.0, device=dev, dtype=torch.float32)
+        triton_adaptive_spring_update(
+            sp_ad_on.W, sp_ad_on.W0, sp_ad_on.K, sp_ad_on.U,
+            sp_ad_on._adapt_r, sp_ad_on._adapt_c, sp_ad_on._adapt_m, sp_ad_on._adapt_s, sp_ad_on._adapt_s_glob,
+            g_ad_2, act_ad, 0.04, e_ema, cfg_ad_on, update_gate=gate_zero_ad,
+        )
+        for nm, prev_t, cur_t in zip(
+            ("W", "W0", "K", "U", "r", "c", "m", "s", "s_glob"),
+            snap,
+            (
+                sp_ad_on.W, sp_ad_on.W0, sp_ad_on.K, sp_ad_on.U,
+                sp_ad_on._adapt_r, sp_ad_on._adapt_c, sp_ad_on._adapt_m, sp_ad_on._adapt_s, sp_ad_on._adapt_s_glob,
+            ),
+            strict=True,
+        ):
+            if float((cur_t.float() - prev_t.float()).abs().max().item()) != 0.0:
+                raise RuntimeError(f"triton_adaptive_spring_update gate=0 violated bitwise freeze on {nm}.")
 
     # 4. Full End-to-End `train_chunk` Parity (2 consecutive chunks on fresh identically seeded networks)
     net_off2 = SpringV6Network(cfg_off, seed=20266203)

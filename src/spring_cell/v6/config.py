@@ -15,6 +15,7 @@ V6_SCHEMA_VERSION: str = "6.0.0-locked"
 VALID_COMPUTE_DTYPES: tuple[str, ...] = ("float64", "float32", "bfloat16")
 VALID_MASTER_DTYPES: tuple[str, ...] = ("float32", "float64")
 VALID_USE_TRITON: tuple[str, ...] = ("auto", "on", "off")
+VALID_SPRING_OPTIMIZERS: tuple[str, ...] = ("sgd", "factored_rms_mom")
 BYTE_VOCAB_SIZE: int = 260
 
 
@@ -119,6 +120,15 @@ class SpringV6Config:
     sigma_a: float = 0.15
     protect_backbone: bool = True
 
+    # Level 7A Opt-In Adaptive Factored-RMS Momentum Springs (defaults keep `"sgd"` bitwise identical)
+    spring_optimizer: str = "sgd"
+    spring_beta1: float = 0.90
+    spring_beta2: float = 0.99
+    spring_rms_eps: float = 1e-8
+    spring_rms_clip: float = 1.0
+    spring_momentum_k_damp: float = 1.0
+    spring_eta_adapt_scale: float = 0.05
+
     # Continual Sparse Spring-MoE Routing & Lifecycle
     beta_ctx: float = 0.12
     eta_proto: float = 0.08
@@ -192,6 +202,17 @@ class SpringV6Config:
         _check_float("sigma_a", self.sigma_a, min_excl=0.01, max_incl=2.0)
         if not isinstance(self.protect_backbone, bool):
             raise TypeError(f"protect_backbone must be a bool, got {type(self.protect_backbone).__name__}.")
+
+        if not isinstance(self.spring_optimizer, str) or self.spring_optimizer not in VALID_SPRING_OPTIMIZERS:
+            raise ValueError(
+                f"spring_optimizer must be one of {VALID_SPRING_OPTIMIZERS}, got {self.spring_optimizer!r}."
+            )
+        _check_float("spring_beta1", self.spring_beta1, min_incl=0.0, max_excl=1.0)
+        _check_float("spring_beta2", self.spring_beta2, min_excl=0.0, max_excl=1.0)
+        _check_float("spring_rms_eps", self.spring_rms_eps, min_excl=0.0, max_incl=1e-2)
+        _check_float("spring_rms_clip", self.spring_rms_clip, min_excl=0.0)
+        _check_float("spring_momentum_k_damp", self.spring_momentum_k_damp, min_incl=0.0, max_incl=1.0)
+        _check_float("spring_eta_adapt_scale", self.spring_eta_adapt_scale, min_excl=0.0, max_incl=10.0)
 
         _check_float("beta_ctx", self.beta_ctx, min_excl=0.0, max_incl=1.0)
         _check_float("eta_proto", self.eta_proto, min_excl=0.0, max_incl=1.0)
